@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! `opc-da-desktop` binary entry point.
 //!
 //! Initializes logging, constructs the Tauri builder, and registers all

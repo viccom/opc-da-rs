@@ -125,7 +125,10 @@ pub fn run_register() -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let reg = build_registration(&exe_path);
     register(&reg)?;
-    eprintln!("opc-da-server-sim: registered (ProgID={})", reg.prog_id);
+    crate::stderr_line(format_args!(
+        "opc-da-server-sim: registered (ProgID={})",
+        reg.prog_id
+    ));
     Ok(())
 }
 
@@ -133,7 +136,10 @@ pub fn run_unregister() -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let reg = build_registration(&exe_path);
     unregister(&reg)?;
-    eprintln!("opc-da-server-sim: unregistered (ProgID={})", reg.prog_id);
+    crate::stderr_line(format_args!(
+        "opc-da-server-sim: unregistered (ProgID={})",
+        reg.prog_id
+    ));
     Ok(())
 }
 

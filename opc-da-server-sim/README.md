@@ -78,10 +78,12 @@ target\debug\opc-da-server-sim.exe
 # opc-da-server-sim.ini 内容：count = 10000
 ```
 
-启动后输出 `opc-da-server-sim: serving (ProgID=opc-da-rs.Sim.1, N tags, count=..., pid=..., launched_by=..., Ctrl+C 退出)` 并阻塞。
-**Ctrl+C 优雅退出**：监听 console 控制事件 → 向已 `Advise` `IOPCShutdown` 的 client 广播
-`opc-da-server-sim shutting down` → 撤销类对象后退出（由库 `runtime::serve` 统一实现；
-`LockServer` 已接 `CoAddRefServerProcess` / `CoReleaseServerProcess`）。
+启动后写日志并阻塞。**Release 构建使用 Windows GUI 子系统**：手动启动或被 OPC client
+经 SCM 拉起都不会创建控制台窗口，启动/运行信息只写 exe 同目录的文件日志。调试构建
+（`cargo build`，未启用 `windows_subsystem`）保留控制台，Ctrl+C 会监听 console 控制事件 →
+向已 `Advise` `IOPCShutdown` 的 client 广播 `opc-da-server-sim shutting down` → 撤销类对象后
+退出（由库 `runtime::serve` 统一实现；`LockServer` 已接 `CoAddRefServerProcess` /
+`CoReleaseServerProcess`）。
 
 ### tag 数量配置（`opc-da-server-sim.ini`）
 
@@ -110,10 +112,11 @@ target\release\logs\opc-da-server-sim.log.YYYY-MM-DD
 
 - 内容：库 `opc-da-server` 的 COM 方法日志（`AddGroup` / `AddItems`（含 item_id 与成败）/
   `SyncIO::Read` / `Write` / `Advise` / `Unadvise` / `BrowseOPCItemIDs`（含返回数））+ sim 启动信息。
-- 手动启动时 stderr 同步输出同一份日志（默认 `DEBUG`；可用 `RUST_LOG` 覆盖级别，如
-  `RUST_LOG=info`。SCM 不继承 shell env，故 SCM 启动恒为默认 `DEBUG`）。
-- 日志文件 appender 初始化失败（exe 目录只读 / 磁盘满 / 权限不足）不 panic：打印告警并降级为
-  仅 stderr，server 仍可启动。
+- Release 构建无控制台，文件是唯一日志出口；调试构建同时把同一份日志写到 stderr（默认
+  `DEBUG`；可用 `RUST_LOG` 覆盖级别，如 `RUST_LOG=info`。SCM 不继承 shell env，故 SCM 启动
+  恒为默认 `DEBUG`）。
+- 日志文件 appender 初始化失败（exe 目录只读 / 磁盘满 / 权限不足）不 panic：调试构建打印告警，
+  release 无控制台时静默降级，server 仍可启动。
 - `/RegServer`、`/UnregServer` 不初始化日志（不在 exe 目录创建 `logs/`）。
 - 排查 client 互操作问题：看 `AddItems` 行的 `item=` / `result=` 是否 `invalid`（item_id 不在
   命名空间），`BrowseOPCItemIDs` 的 `count=` 是否符合预期。
