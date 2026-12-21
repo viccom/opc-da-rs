@@ -82,6 +82,7 @@ fn run_server() -> Result<()> {
         &factory,
         "opc-da-server shutting down",
         || eprintln!("opc-da-server: serving (Ctrl+C 退出)"),
+        || eprintln!("opc-da-server: shutting down (notifying clients)"),
     )?;
     Ok(())
 }

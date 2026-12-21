@@ -118,9 +118,10 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
 
     /// `SetName`：改 group 名。
     ///
-    /// 若本 group 已 public，且新名字已被另一个 public group 占用 → `E_INVALIDARG`
-    ///（保持 public 注册表"按名字唯一"的不变量）。改名后同步更新 public 注册表；
-    /// `ServerObj` 按名字查找是实时读 `GroupInner.name`，无需额外通知。
+    /// 若新名字已被另一个 public group 占用 → `E_INVALIDARG`
+    ///（保持 public 注册表"按名字唯一"的不变量；private group 改名也保守检查）。
+    /// 改名后同步更新 public 注册表；`ServerObj` 按名字查找是实时读
+    /// `GroupInner.name`，无需额外通知。
     fn SetName(&self, szname: &PCWSTR) -> Result<()> {
         let name = pwstr_to_string(PWSTR(szname.as_ptr().cast_mut()));
         if crate::objects::public_groups::name_taken_by_other(self.sched_key, &name) {

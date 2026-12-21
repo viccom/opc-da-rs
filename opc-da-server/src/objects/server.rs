@@ -1521,16 +1521,16 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
         let arr = if n == 0 {
             core::ptr::null_mut()
         } else {
-            // SAFETY: CoTaskMemAlloc elements[n]（checked_mul 防溢出）。
-            let p = unsafe {
-                CoTaskMemAlloc(
-                    size_of::<tagOPCBROWSEELEMENT>()
-                        .checked_mul(n)
-                        .ok_or(E_OUTOFMEMORY)?,
-                )
-            }
-            .cast::<tagOPCBROWSEELEMENT>();
+            let Some(bytes) = size_of::<tagOPCBROWSEELEMENT>().checked_mul(n) else {
+                // SAFETY: cp_out 由本函数上一段分配（可能为 null，CoTaskMemFree 容忍）。
+                unsafe { CoTaskMemFree(Some(cp_out.0.cast())) };
+                return Err(Error::from(E_OUTOFMEMORY));
+            };
+            // SAFETY: CoTaskMemAlloc elements[n]。
+            let p = unsafe { CoTaskMemAlloc(bytes) }.cast::<tagOPCBROWSEELEMENT>();
             if p.is_null() {
+                // SAFETY: 同上，释放已分配的续点串。
+                unsafe { CoTaskMemFree(Some(cp_out.0.cast())) };
                 return Err(E_OUTOFMEMORY.into());
             }
             p

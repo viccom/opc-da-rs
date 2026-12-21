@@ -20,20 +20,22 @@ use windows::core::{GUID, Result};
 /// - `CoInitializeSecurity` 用标准 OPC DA server 配置：`CONNECT` 认证级 + `IDENTIFY` 模拟 +
 ///   `EOAC_NONE`（本机/远程 client 均可连接；远程 DCOM 需匹配 client 认证级）；
 /// - `on_ready` 在类对象已恢复（可被激活）后调用，用于打印 "serving" 之类就绪信息；
-/// - 关停时先向所有 `Advise` 了 `IOPCShutdown` 的 client 广播 `shutdown_reason`，再撤销
-///   类对象后返回（`main` 随即退出进程）。
+/// - 关停时先调用 `on_shutdown`（调用方打印自己的关停提示），再向所有 `Advise` 了
+///   `IOPCShutdown` 的 client 广播 `shutdown_reason`，最后撤销类对象后返回（`main` 随即退出进程）。
 ///
 /// # Errors
 ///
 /// COM 初始化 / 安全设置 / 类对象注册 / 撤销失败时返回原始 COM 错误。
-pub fn serve<F>(
+pub fn serve<F, S>(
     clsid: GUID,
     factory: &IClassFactory,
     shutdown_reason: &str,
     on_ready: F,
+    on_shutdown: S,
 ) -> Result<()>
 where
     F: FnOnce(),
+    S: FnOnce(),
 {
     // SAFETY: 标准 EXE server 启动序列（见模块文档）：
     // - `CoIncrementMTAUsage` 让本线程/进程加入 MTA（幂等）；
@@ -68,7 +70,7 @@ where
     on_ready();
     crate::shutdown::install_ctrl_handler();
     crate::shutdown::wait_for_shutdown();
-    tracing::info!("server shutting down: notifying clients");
+    on_shutdown();
     crate::objects::notify_all_shutdown(shutdown_reason);
     // SAFETY: cookie 来自上面的 CoRegisterClassObject，且类对象此刻仍有效。
     unsafe { CoRevokeClassObject(cookie)? };

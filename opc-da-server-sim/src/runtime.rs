@@ -117,6 +117,7 @@ pub fn run_server() -> Result<()> {
                 exe_dir().display()
             );
         },
+        || tracing::info!("opc-da-server-sim: shutting down (notifying clients)"),
     )?;
     Ok(())
 }

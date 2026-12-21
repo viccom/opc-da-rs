@@ -176,7 +176,11 @@ impl Scheduler {
             data_sinks,
             last_keepalive: AtomicU64::new(now_ms()),
         });
-        locked(&self.registry).insert(key, (Arc::clone(&job), rate));
+        // 锁顺序固定 registry → buckets，且两把锁覆盖整个注册过程：若先放 registry 再取
+        // buckets，并发的 unregister/set_rate 会在此间隙看不到新 job 或把它留在旧桶，
+        // 成为 registry 不再认识的幽灵 job（永不注销、持续被 tick 派发）。
+        let mut registry = locked(&self.registry);
+        registry.insert(key, (Arc::clone(&job), rate));
         let mut buckets = locked(&self.buckets);
         let bucket = buckets.entry(rate).or_insert_with(|| Bucket {
             jobs: Vec::new(),
@@ -187,10 +191,10 @@ impl Scheduler {
 
     /// 注销一个组的推送任务（`GroupObj::Drop` 调）。key 不存在则 no-op（幂等）。
     pub(crate) fn unregister(&self, key: u32) {
-        // 先取 removed（registry guard 在此语句末释放），再 if let——避免锁持有延长到 if body
-        //（clippy significant_drop_in_scrutinee）。
-        let removed = locked(&self.registry).remove(&key);
-        if let Some((_, rate)) = removed {
+        // 持 registry 锁期间完成 buckets 清理（锁序 registry → buckets），与 register/set_rate
+        // 互斥，避免清桶与移桶交错留下幽灵 job。
+        let mut registry = locked(&self.registry);
+        if let Some((_, rate)) = registry.remove(&key) {
             let mut buckets = locked(&self.buckets);
             if let Some(bucket) = buckets.get_mut(&rate) {
                 bucket.jobs.retain(|j| j.key != key);
@@ -204,22 +208,21 @@ impl Scheduler {
     /// key 不存在（已注销）或周期未变时 no-op。
     pub(crate) fn set_rate(&self, key: u32, rate_ms: u32) {
         let new_rate = Duration::from_millis(u64::from(rate_ms.max(1)));
-        // 先改 registry（与 register/unregister 相同的锁顺序：registry → buckets）。
-        let (job, old_rate) = {
-            let mut registry = locked(&self.registry);
-            let Some((job, old_rate)) = registry.get_mut(&key) else {
-                return;
-            };
-            if *old_rate == new_rate {
-                return;
-            }
-            let job = Arc::clone(job);
-            let old = *old_rate;
-            *old_rate = new_rate;
-            (job, old)
+        // 与 register/unregister 同锁序（registry → buckets），且 registry 锁覆盖移桶全过程：
+        // 若中途释放 registry，并发 set_rate/unregister 会按旧 rate 找不到 job，移桶操作随后
+        // 又把 job 推进旧桶，留下幽灵副本。
+        let mut registry = locked(&self.registry);
+        let Some((job, prev_rate)) = registry.get_mut(&key) else {
+            return;
         };
+        if *prev_rate == new_rate {
+            return;
+        }
+        let job = Arc::clone(job);
+        let prev = *prev_rate;
+        *prev_rate = new_rate;
         let mut buckets = locked(&self.buckets);
-        if let Some(bucket) = buckets.get_mut(&old_rate) {
+        if let Some(bucket) = buckets.get_mut(&prev) {
             bucket.jobs.retain(|j| j.key != key);
         }
         let bucket = buckets.entry(new_rate).or_insert_with(|| Bucket {

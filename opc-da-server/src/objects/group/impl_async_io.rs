@@ -32,6 +32,10 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
             return Ok(());
         }
         if phserver.is_null() || pperrors.is_null() || pdwcancelid.is_null() {
+            if !pperrors.is_null() {
+                // SAFETY: 调用方 out 指针（非 null）；失败路径置 null，防 client 读未初始化 out。
+                unsafe { *pperrors = core::ptr::null_mut() };
+            }
             return Err(Error::from(E_POINTER));
         }
         let n = dwcount as usize;
