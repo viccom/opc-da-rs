@@ -92,8 +92,8 @@ in *Protocol coverage*); every method of the DA 2.0/3.0 interfaces above is impl
 - **Locale**: `IOPCCommon` accepts locale 0 (system default) and 1033 (en-US); error strings
   and property descriptions are English.
 - **Browse filters**: `IOPCBrowseServerAddressSpace::BrowseOPCItemIDs` honours
-  `szFilterCriteria` (case-insensitive substring), `vtDataTypeFilter` and
-  `dwAccessRightsFilter`.
+  `szFilterCriteria` (OPC `*` / `?` wildcards, case-insensitive; a filter without wildcards
+  keeps case-insensitive substring semantics), `vtDataTypeFilter` and `dwAccessRightsFilter`.
 - **DA 3.0 browse**: `IOPCBrowse::Browse` pages through elements with a *stateless*
   continuation point (the item id and next offset joined by U+001F), honours the browse filter
   and the element-name filter, and attaches property blocks when `bReturnAllProperties` or an

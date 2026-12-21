@@ -51,7 +51,7 @@ pub fn encode_continuation(item_id: &str, offset: usize) -> String {
     format!("{item_id}{CP_SEP}{offset}")
 }
 
-/// 列出一个位置下的 browse 元素（应用 browse filter 与名称子串过滤）。
+/// 列出一个位置下的 browse 元素（应用 browse filter 与名称过滤）。
 ///
 /// `item_id` 为空 = 根；hierarchical 下按 `.` 分段定位。`name_filter` 为空 = 不过滤；
 /// vendor filter 没有对应语义（本 server 无 vendor 专有元素），由调用方忽略。
@@ -62,8 +62,7 @@ pub fn browse_elements(
     filter: i32,
     name_filter: &str,
 ) -> Vec<BrowseElement> {
-    let needle = name_filter.to_lowercase();
-    let keep = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
+    let keep = |name: &str| super::browse_filter::matches(name, name_filter);
     let want_branch = filter != FILTER_ITEMS;
     let want_leaf = filter != FILTER_BRANCHES;
 
@@ -222,6 +221,10 @@ mod tests {
                 .iter()
                 .all(|e| e.name.to_lowercase().contains("random"))
         );
+        let starred = browse_elements(&ds, "", FILTER_ITEMS, "*");
+        assert_eq!(starred.len(), 4, "criteria=* 匹配全部");
+        let prefixed = browse_elements(&ds, "", FILTER_ITEMS, "random.*");
+        assert_eq!(prefixed.len(), 2, "criteria=random.* 匹配 2 个");
     }
 
     /// continuation point 编码/解析往返；非法格式返回 `None`。

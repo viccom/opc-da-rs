@@ -717,11 +717,18 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
         {
             return Err(E_POINTER.into());
         }
+        // 错误路径防御：0-item 客户端及 Delphi 客户端忽略 HRESULT 直接读 out；
+        // 先把所有 out 置 null，未知 item 时就不会读到未初始化栈指针（AV）。
+        unsafe {
+            *pdwcount = 0;
+            *pppropertyids = core::ptr::null_mut();
+            *ppdescriptions = core::ptr::null_mut();
+            *ppvtdatatypes = core::ptr::null_mut();
+        }
         let item_id = pwstr_to_string(PWSTR(szitemid.as_ptr().cast_mut()));
-        let meta = self
-            .data_source
-            .item_meta(&item_id)
-            .ok_or_else(|| Error::from(OPC_E_UNKNOWNITEMID))?;
+        let Some(meta) = self.data_source.item_meta(&item_id) else {
+            return Err(Error::from(OPC_E_UNKNOWNITEMID));
+        };
         // 内置 4 属性 + 数据源声明 EU range 时的 EU_TYPE/LOW_EU/HIGH_EU——元数据单一来源
         // （与 IOPCBrowse 的属性块同源，见 item_properties 模块）。
         let range = self.data_source.item_range(&item_id);
@@ -814,15 +821,23 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
         ppvdata: *mut *mut VARIANT,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
-        if dwcount == 0 || pdwpropertyids.is_null() || ppvdata.is_null() || pperrors.is_null() {
+        // 0-item / 无效指针：out 置 null（防御 Delphi 客户端忽略 HRESULT 读 out → AV）。
+        // 注意：即使 out 指针为 null 也不能解引用，故先逐个判空。
+        if ppvdata.is_null() || pperrors.is_null() {
+            return Err(E_POINTER.into());
+        }
+        unsafe {
+            *ppvdata = core::ptr::null_mut();
+            *pperrors = core::ptr::null_mut();
+        }
+        if dwcount == 0 || pdwpropertyids.is_null() {
             return Err(E_POINTER.into());
         }
         let n = dwcount as usize;
         let item_id = pwstr_to_string(PWSTR(szitemid.as_ptr().cast_mut()));
-        let meta = self
-            .data_source
-            .item_meta(&item_id)
-            .ok_or_else(|| Error::from(OPC_E_UNKNOWNITEMID))?;
+        let Some(meta) = self.data_source.item_meta(&item_id) else {
+            return Err(Error::from(OPC_E_UNKNOWNITEMID));
+        };
         // SAFETY: CoTaskMemAlloc values[n] + errors[n]。checked_mul 防 32 位溢出（见上）。
         let values_ptr = unsafe {
             CoTaskMemAlloc(
@@ -883,11 +898,15 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
         ppsznewitemids: *mut *mut PWSTR,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
-        if dwcount == 0
-            || pdwpropertyids.is_null()
-            || ppsznewitemids.is_null()
-            || pperrors.is_null()
-        {
+        // 0-item / 无效指针：out 置 null（防御 Delphi 客户端忽略 HRESULT 读 out → AV）。
+        if ppsznewitemids.is_null() || pperrors.is_null() {
+            return Err(E_POINTER.into());
+        }
+        unsafe {
+            *ppsznewitemids = core::ptr::null_mut();
+            *pperrors = core::ptr::null_mut();
+        }
+        if dwcount == 0 || pdwpropertyids.is_null() {
             return Err(E_POINTER.into());
         }
         let n = dwcount as usize;
@@ -1111,7 +1130,7 @@ impl ServerObj_Impl {
     }
     /// 对 `BrowseOPCItemIDs` 的结果应用三个过滤参数（criteria / datatype / access rights）。
     ///
-    /// - `criteria`：名称子串过滤（忽略大小写）。
+    /// - `criteria`：名称过滤。含 `*` / `?` 时按 OPC 通配符匹配；否则保留子串匹配（忽略大小写）。
     /// - `vt`：canonical 数据类型过滤（0 = 不限）；只作用于叶子（分支类型未知，保留）。
     /// - `access`：访问权限过滤（0 = 不限；要求 item 权限是请求位的超集）。
     fn apply_browse_filters(
@@ -1127,12 +1146,11 @@ impl ServerObj_Impl {
         }
         let flat_ns = self.data_source.query_organization() == NsOrganization::Flat;
         let pos = locked(&self.inner).browse_pos.clone();
-        let criteria_lower = criteria.to_lowercase();
         items
             .into_iter()
             .filter(|name| {
                 // (1) 名称过滤。
-                if !criteria_lower.is_empty() && !name.to_lowercase().contains(&criteria_lower) {
+                if !super::browse_filter::matches(name, criteria) {
                     return false;
                 }
                 // (2) 分支：类型/权限未知，只要名称通过就保留。
@@ -1545,6 +1563,18 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
         pdwcount: *mut u32,
         ppbrowseelements: *mut *mut tagOPCBROWSEELEMENT,
     ) -> Result<()> {
+        // 错误路径防御：out 一律先置 null（Delphi 客户端忽略 HRESULT 读 out → AV）。
+        // 注意 pszcontinuationpoint 是 in/out：失败时不能动它（保留 client 传入的续点串），
+        // 只在成功路径末尾替换；其余 out 逐个判空后写 null。
+        if !pbmoreelements.is_null() {
+            unsafe { *pbmoreelements = BOOL::from(false) };
+        }
+        if !pdwcount.is_null() {
+            unsafe { *pdwcount = 0 };
+        }
+        if !ppbrowseelements.is_null() {
+            unsafe { *ppbrowseelements = core::ptr::null_mut() };
+        }
         if pszcontinuationpoint.is_null()
             || pbmoreelements.is_null()
             || pdwcount.is_null()
@@ -1556,7 +1586,7 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
         let item_id = pwstr_to_string(PWSTR(szitemid.as_ptr().cast_mut()));
         // SAFETY: pszcontinuationpoint 非空（上面校验）。
         let cp_in = unsafe { *pszcontinuationpoint };
-        // 解析续点：**先校验、后释放**——非法续点直接拒绝，不动 out 槽也不释放原串
+        // 解析续点：**先校验、后释放**——非法续点直接拒绝，不动续点槽也不释放原串
         //（若先 free 再报错，out 槽会残留悬垂指针，client 重试/释放即 double free）。
         // 旧续点只在成功路径末尾释放（所有权在 server）。
         let start = if cp_in.is_null() {
@@ -1835,6 +1865,33 @@ mod tests {
         assert_eq!(branches, vec!["plant0".to_string(), "plant1".to_string()]);
     }
 
+    /// 根节点 `BRANCH` + 标准客户端通配符 `*` → 全部分支（回归：曾被当子串返回 0）。
+    #[test]
+    fn browse_hierarchical_branch_wildcard_star() {
+        let b = hier_browse();
+        let crit = wide("*");
+        // SAFETY: b 同进程 implement；crit 为有效宽串；返回枚举器由本测试释放。
+        unsafe {
+            let en = b
+                .BrowseOPCItemIDs(OPC_BRANCH, PCWSTR(crit.as_ptr()), 0, 0)
+                .expect("BrowseOPCItemIDs *");
+            let mut out = Vec::new();
+            loop {
+                let mut buf = [PWSTR::null(); 16];
+                let mut fetched = 0u32;
+                let hr = en.Next(&mut buf, Some(&raw mut fetched));
+                if !hr.is_ok() || fetched == 0 {
+                    break;
+                }
+                for p in buf.iter().take(fetched as usize) {
+                    out.push(pwstr_to_string(*p));
+                    CoTaskMemFree(Some(p.as_ptr() as *const _));
+                }
+            }
+            assert_eq!(out, vec!["plant0".to_string(), "plant1".to_string()]);
+        }
+    }
+
     /// DOWN plant0 → BRANCH=[line0,line1]；再 DOWN line0 → LEAF=[sensor0,sensor1,sensor2]（相对名）。
     #[test]
     fn browse_hierarchical_down_then_leaf() {
@@ -1955,6 +2012,116 @@ mod tests {
             CoTaskMemFree(Some(ids.cast()));
             CoTaskMemFree(Some(descs.cast()));
             CoTaskMemFree(Some(vts.cast()));
+        }
+    }
+
+    /// 0-item / 未知 item 错误路径必须把 out 指针置 null。
+    ///
+    /// 回归：Delphi 客户端（Prosys）发 0-item 属性请求做握手/清理，忽略 HRESULT 直接读
+    /// out；旧实现返 E_POINTER 却不写 out → 客户端读未初始化栈指针 → access violation
+    ///（"Read of address xxx"）。用非零哨兵初始化 out，调用后断言被置 null。
+    #[test]
+    fn item_properties_error_paths_null_out_pointers() {
+        let server: IOPCItemProperties = ServerObj::new().into();
+        let id = wide("Random.Int4");
+        let unknown = wide("no.such.item");
+        // 哨兵：非 0 的悬垂指针（仅检查是否被置 null，绝不解引用）。
+        fn dangling<T>() -> *mut T {
+            core::ptr::NonNull::<T>::dangling().as_ptr()
+        }
+
+        // QueryAvailableProperties：未知 item。
+        unsafe {
+            let mut count = 0u32;
+            let mut ids = dangling::<u32>();
+            let mut descs = dangling::<PWSTR>();
+            let mut vts = dangling::<u16>();
+            let hr = server.QueryAvailableProperties(
+                PCWSTR(unknown.as_ptr()),
+                &raw mut count,
+                &raw mut ids,
+                &raw mut descs,
+                &raw mut vts,
+            );
+            assert!(hr.is_err(), "未知 item 应失败");
+            assert!(
+                ids.is_null(),
+                "QueryAvailableProperties 未知 item 应置 null ids"
+            );
+            assert!(descs.is_null(), "应置 null descs");
+            assert!(vts.is_null(), "应置 null vts");
+        }
+
+        // GetItemProperties：dwcount==0。
+        unsafe {
+            let mut values = dangling::<VARIANT>();
+            let mut errors = dangling::<HRESULT>();
+            let hr = server.GetItemProperties(
+                PCWSTR(id.as_ptr()),
+                0,
+                core::ptr::null(),
+                &raw mut values,
+                &raw mut errors,
+            );
+            assert!(hr.is_err(), "0-item 应失败");
+            assert!(
+                values.is_null(),
+                "GetItemProperties 0-item 应置 null values"
+            );
+            assert!(errors.is_null(), "应置 null errors");
+        }
+
+        // GetItemProperties：未知 item。
+        unsafe {
+            let pids = [1u32];
+            let mut values = dangling::<VARIANT>();
+            let mut errors = dangling::<HRESULT>();
+            let hr = server.GetItemProperties(
+                PCWSTR(unknown.as_ptr()),
+                1,
+                pids.as_ptr(),
+                &raw mut values,
+                &raw mut errors,
+            );
+            assert!(hr.is_err(), "未知 item 应失败");
+            assert!(
+                values.is_null(),
+                "GetItemProperties 未知 item 应置 null values"
+            );
+            assert!(errors.is_null(), "应置 null errors");
+        }
+
+        // LookupItemIDs：dwcount==0。
+        unsafe {
+            let mut ids = dangling::<PWSTR>();
+            let mut errors = dangling::<HRESULT>();
+            let hr = server.LookupItemIDs(
+                PCWSTR(id.as_ptr()),
+                0,
+                core::ptr::null(),
+                &raw mut ids,
+                &raw mut errors,
+            );
+            assert!(hr.is_err(), "0-item 应失败");
+            assert!(ids.is_null(), "LookupItemIDs 0-item 应置 null ids");
+            assert!(errors.is_null(), "应置 null errors");
+        }
+
+        // LookupItemIDs：未知 item。
+        unsafe {
+            let pids = [1u32];
+            let mut ids = dangling::<PWSTR>();
+            let mut errors = dangling::<HRESULT>();
+            let hr = server.LookupItemIDs(
+                PCWSTR(unknown.as_ptr()),
+                1,
+                pids.as_ptr(),
+                &raw mut ids,
+                &raw mut errors,
+            );
+            assert!(hr.is_err(), "未知 item 应失败");
+            assert!(ids.is_null(), "LookupItemIDs 未知 item 应置 null ids");
+            assert!(errors.is_null(), "应置 null errors");
         }
     }
 
@@ -2402,6 +2569,46 @@ mod tests {
         assert!(
             filtered.iter().all(|s| s.to_lowercase().contains("random")),
             "结果应匹配 criteria: {filtered:?}"
+        );
+    }
+
+    /// `BrowseOPCItemIDs` 的 szFilterCriteria 通配符：`*` / `?`，忽略大小写。
+    ///
+    /// 标准 OPC 客户端（如 Prosys）在根节点传 `*`；旧实现按子串匹配，返回 0 个 item。
+    #[test]
+    fn browse_name_criteria_wildcard_filter() {
+        let b: IOPCBrowseServerAddressSpace = ServerObj::new().into();
+        let all: Vec<u16> = "*\0".encode_utf16().collect();
+        // SAFETY: b 同进程；all 为有效宽串。
+        let filtered =
+            unsafe { b.BrowseOPCItemIDs(OPC_LEAF, PCWSTR(all.as_ptr()), 0, 0) }.expect("browse *");
+        assert_eq!(
+            collect_enum(&filtered).len(),
+            4,
+            "criteria=* 应匹配全部 leaf"
+        );
+
+        let random: Vec<u16> = "random.*\0".encode_utf16().collect();
+        // SAFETY: 同上；random 为有效宽串。
+        let filtered = unsafe { b.BrowseOPCItemIDs(OPC_LEAF, PCWSTR(random.as_ptr()), 0, 0) }
+            .expect("browse random.*");
+        let filtered = collect_enum(&filtered);
+        assert_eq!(filtered.len(), 2, "criteria=random.* 应匹配 2 个");
+        assert!(
+            filtered
+                .iter()
+                .all(|s| s.to_lowercase().starts_with("random.")),
+            "结果应匹配 criteria: {filtered:?}"
+        );
+
+        let one_char: Vec<u16> = "?andom.int?\0".encode_utf16().collect();
+        // SAFETY: 同上；one_char 为有效宽串。
+        let filtered = unsafe { b.BrowseOPCItemIDs(OPC_LEAF, PCWSTR(one_char.as_ptr()), 0, 0) }
+            .expect("browse ?andom.int?");
+        assert_eq!(
+            collect_enum(&filtered).len(),
+            1,
+            "criteria=?andom.int? 应匹配 1 个"
         );
     }
 

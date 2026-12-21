@@ -13,6 +13,7 @@
 
 mod browse;
 pub(crate) mod browse_da3;
+pub(crate) mod browse_filter;
 pub(crate) mod connection_point;
 mod enumerators;
 mod group;
