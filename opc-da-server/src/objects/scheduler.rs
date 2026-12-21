@@ -353,6 +353,16 @@ fn push_one(job: &PublishJob) {
                 if !entry.active {
                     continue;
                 }
+                // per-item 采样率（IOPCItemSamplingMgt）：未到期的 tick 跳过该 item。
+                if let Some(rate_ms) = entry.sampling_rate_ms {
+                    let due = entry.last_eval.is_none_or(|t| {
+                        t.elapsed() >= Duration::from_millis(u64::from(rate_ms.max(1)))
+                    });
+                    if !due {
+                        continue;
+                    }
+                }
+                entry.last_eval = Some(Instant::now());
                 let (val, qual, t) = job.data_source.read(&entry.item_id);
                 let nv = crate::data_source::normalize_variant(&val);
                 let range = job.data_source.item_range(&entry.item_id);

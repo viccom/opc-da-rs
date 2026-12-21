@@ -13,11 +13,12 @@ Native OPC DA **Custom Server** library for Rust — implement OPC DA servers as
 | Host | Interfaces |
 | :--- | :--- |
 | Server object | `IOPCServer` (AddGroup / RemoveGroup / GetStatus / GetGroupByName / CreateGroupEnumerator), `IOPCCommon` (locale + client name), `IOPCServerPublicGroups` (GetPublicGroupByName / RemovePublicGroup), `IConnectionPointContainer` (IOPCShutdown), `IOPCItemProperties`, `IOPCItemIO` (DA 3.0 direct read/write), `IOPCBrowseServerAddressSpace` (flat + hierarchical, with browse filters) |
-| Group object | `IOPCItemMgt` (incl. SetDatatypes / CreateEnumerator), `IOPCGroupStateMgt` (incl. CloneGroup), `IOPCPublicGroupStateMgt` (GetState / MoveToPublic), `IOPCGroupStateMgt2` (SetKeepAlive / GetKeepAlive), `IOPCSyncIO`, `IOPCSyncIO2` (ReadMaxAge / WriteVQT), `IOPCAsyncIO2` (Read / Write / Refresh2 / Cancel2 / SetEnable / GetEnable), `IOPCAsyncIO3` (ReadMaxAge / WriteVQT / RefreshMaxAge), `IOPCItemDeadbandMgt` (per-item deadband), `IConnectionPointContainer` (IOPCDataCallback, incl. EnumConnectionPoints) |
+| Group object | `IOPCItemMgt` (incl. SetDatatypes / CreateEnumerator), `IOPCGroupStateMgt` (incl. CloneGroup), `IOPCPublicGroupStateMgt` (GetState / MoveToPublic), `IOPCGroupStateMgt2` (SetKeepAlive / GetKeepAlive), `IOPCSyncIO`, `IOPCSyncIO2` (ReadMaxAge / WriteVQT), `IOPCAsyncIO2` (Read / Write / Refresh2 / Cancel2 / SetEnable / GetEnable), `IOPCAsyncIO3` (ReadMaxAge / WriteVQT / RefreshMaxAge), `IOPCItemDeadbandMgt` (per-item deadband), `IOPCItemSamplingMgt` (per-item sampling rate / buffer flag), `IConnectionPointContainer` (IOPCDataCallback, incl. EnumConnectionPoints) |
 | Infrastructure | `IClassFactory` (LockServer → CoAddRef/ReleaseServerProcess), `IEnumString`, `IEnumConnectionPoints`, `IEnumOPCItemAttributes`, `IConnectionPoint` |
 
-Still `E_NOTIMPL`: `IOPCBrowse`, `IOPCAsyncIO`, `IOPCItemSamplingMgt`, `IDataObject`, and
-`IClassFactory` aggregation. All sub-methods of the implemented interfaces are done.
+Still `E_NOTIMPL` / not implemented as an interface: `IOPCBrowse` (DA 3.0), `IOPCAsyncIO`
+(DA 1.0) / `IDataObject`, and `IClassFactory` aggregation. All sub-methods of the implemented
+interfaces are done.
 
 ## Behaviour notes
 
@@ -32,6 +33,9 @@ Still `E_NOTIMPL`: `IOPCBrowse`, `IOPCAsyncIO`, `IOPCItemSamplingMgt`, `IDataObj
   read/write callbacks; `Refresh2` returns `E_FAIL` while disabled.
 - **Per-item deadband**: `IOPCItemDeadbandMgt` overrides the group percentage for individual
   items; the scheduler applies it when deciding whether to push.
+- **Per-item sampling**: `IOPCItemSamplingMgt` sampling rates make the scheduler skip ticks
+  that are not yet due for that item (0 = follow the group rate). The buffer-enable flag is
+  stored and read back, but has no effect (there is no separate item buffer).
 - **Browse filters**: `IOPCBrowseServerAddressSpace::BrowseOPCItemIDs` honours
   `szFilterCriteria` (case-insensitive substring), `vtDataTypeFilter` and
   `dwAccessRightsFilter`.

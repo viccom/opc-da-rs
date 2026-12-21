@@ -20,6 +20,7 @@
 //! `IOPCAsyncIO3`：`ReadMaxAge` / `WriteVQT` / `RefreshMaxAge`（无缓存数据源下等价
 //! AsyncIO2 的对应方法）。
 //! `IOPCItemDeadbandMgt`：per-item deadband（覆盖 group 百分比，调度器推送过滤时生效）。
+//! `IOPCItemSamplingMgt`：per-item 采样率（调度器跳过未到期 tick）与缓冲开关（仅保存/回读）。
 //!
 //! 组级 `active=false` 或 `SetEnable(FALSE)` 时调度器不推送、`Refresh2` 返回 `E_FAIL`
 //!（OPC DA 规范：非活动组 / 回调关闭时不产生 data-change 回调）。
@@ -47,9 +48,10 @@ use opc_da_client::bindings::da::{
     IEnumOPCItemAttributes, IOPCAsyncIO2, IOPCAsyncIO2_Impl, IOPCAsyncIO3, IOPCAsyncIO3_Impl,
     IOPCDataCallback, IOPCGroupStateMgt, IOPCGroupStateMgt_Impl, IOPCGroupStateMgt2,
     IOPCGroupStateMgt2_Impl, IOPCItemDeadbandMgt, IOPCItemDeadbandMgt_Impl, IOPCItemMgt,
-    IOPCItemMgt_Impl, IOPCPublicGroupStateMgt, IOPCPublicGroupStateMgt_Impl, IOPCSyncIO,
-    IOPCSyncIO_Impl, IOPCSyncIO2, IOPCSyncIO2_Impl, OPC_DS_DEVICE, OPC_QUALITY_BAD,
-    tagOPCDATASOURCE, tagOPCITEMDEF, tagOPCITEMRESULT, tagOPCITEMSTATE, tagOPCITEMVQT,
+    IOPCItemMgt_Impl, IOPCItemSamplingMgt, IOPCItemSamplingMgt_Impl, IOPCPublicGroupStateMgt,
+    IOPCPublicGroupStateMgt_Impl, IOPCSyncIO, IOPCSyncIO_Impl, IOPCSyncIO2, IOPCSyncIO2_Impl,
+    OPC_DS_DEVICE, OPC_QUALITY_BAD, tagOPCDATASOURCE, tagOPCITEMDEF, tagOPCITEMRESULT,
+    tagOPCITEMSTATE, tagOPCITEMVQT,
 };
 
 use crate::data_source::DataSource;
@@ -124,6 +126,14 @@ pub struct ItemEntry {
     /// per-item deadband 百分比（`IOPCItemDeadbandMgt`）。`None` = 沿用 group 的
     /// `percent_deadband`；`Some` 时覆盖之（调度器推送过滤用）。
     pub deadband: Option<f32>,
+    /// per-item 采样率（ms，`IOPCItemSamplingMgt`）。`None` = 每个 group tick 都评估；
+    /// `Some` 时调度器按该间隔跳过未到期的 tick。
+    pub sampling_rate_ms: Option<u32>,
+    /// 上次评估时刻（per-item 采样率判期用；`None` = 从未评估 → 立即到期）。
+    pub last_eval: Option<std::time::Instant>,
+    /// per-item 缓冲开关（`IOPCItemSamplingMgt`）。语义占位：本 server 无独立 item 缓冲，
+    /// 仅如实保存/回读客户端设置。
+    pub buffer_enabled: bool,
 }
 
 /// Group 的可变状态（item 注册表 + handle 分配器 + group state）。`Mutex` 守护，跨 COM 调用线程。
@@ -205,6 +215,9 @@ struct ClonedItem {
     data_type: VARENUM,
     last_pushed: Option<crate::data_source::PushState>,
     deadband: Option<f32>,
+    sampling_rate_ms: Option<u32>,
+    last_eval: Option<std::time::Instant>,
+    buffer_enabled: bool,
 }
 
 /// OPC DA Group COM 对象。
@@ -219,6 +232,7 @@ struct ClonedItem {
     IOPCSyncIO,
     IOPCSyncIO2,
     IOPCItemDeadbandMgt,
+    IOPCItemSamplingMgt,
     IOPCAsyncIO2,
     IOPCAsyncIO3,
     IConnectionPointContainer
@@ -519,6 +533,9 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
                             data_type: meta.data_type,
                             last_pushed: None,
                             deadband: None,
+                            sampling_rate_ms: None,
+                            last_eval: None,
+                            buffer_enabled: true,
                         },
                     );
                     // SAFETY: ppaddresults 由 prealloc 的 CoTaskMemAlloc 分配（未初始化裸内存）；i < n。
@@ -1114,6 +1131,9 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
                     data_type: e.data_type,
                     last_pushed: e.last_pushed,
                     deadband: e.deadband,
+                    sampling_rate_ms: e.sampling_rate_ms,
+                    last_eval: e.last_eval,
+                    buffer_enabled: e.buffer_enabled,
                 })
                 .collect()
         };
@@ -1142,6 +1162,9 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
                         data_type: item.data_type,
                         last_pushed: item.last_pushed,
                         deadband: item.deadband,
+                        sampling_rate_ms: item.sampling_rate_ms,
+                        last_eval: item.last_eval,
+                        buffer_enabled: item.buffer_enabled,
                     },
                 );
             }
@@ -1987,6 +2010,236 @@ impl IOPCAsyncIO3_Impl for GroupObj_Impl {
     }
 }
 
+impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
+    /// `SetItemSamplingRate`：设置 per-item 采样率（ms），返回 server 采纳值（逐项数组）。
+    ///
+    /// `0` 表示"沿用 group 的 update_rate"（存为 `None`）。调度器推送时按该间隔跳过未到期
+    /// 的 tick（见 `scheduler::push_one`）。未知 handle 返回 `E_INVALIDARG`。
+    fn SetItemSamplingRate(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        pdwrequestedsamplingrate: *const u32,
+        ppdwrevisedsamplingrate: *mut *mut u32,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && (pdwrequestedsamplingrate.is_null() || ppdwrevisedsamplingrate.is_null()) {
+            return Err(Error::from(E_POINTER));
+        }
+        if n == 0 {
+            if !ppdwrevisedsamplingrate.is_null() {
+                // SAFETY: 调用方 out 指针；空操作写 null。
+                unsafe { *ppdwrevisedsamplingrate = core::ptr::null_mut() };
+            }
+            return Ok(());
+        }
+        // SAFETY: CoTaskMemAlloc revised[n]（checked_mul 防 32 位溢出）。
+        let revised_ptr = unsafe {
+            CoTaskMemAlloc(size_of::<u32>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<u32>()
+        };
+        if revised_ptr.is_null() {
+            return Err(Error::from(E_OUTOFMEMORY));
+        }
+        // SAFETY: ppdwrevisedsamplingrate 非空（上面校验）。
+        unsafe { *ppdwrevisedsamplingrate = revised_ptr };
+        tracing::debug!(method = "SetItemSamplingRate", count = n);
+        let mut inner = locked(&self.inner);
+        for i in 0..n {
+            // SAFETY: phserver / pdwrequestedsamplingrate 各含 dwcount 项；revised 数组 n 槽；i < n。
+            let (h, requested) = unsafe { (*phserver.add(i), *pdwrequestedsamplingrate.add(i)) };
+            let hr = match inner.items.get_mut(&h) {
+                Some(entry) => {
+                    entry.sampling_rate_ms = (requested != 0).then_some(requested);
+                    // SAFETY: revised 数组含 n 槽；i < n。
+                    unsafe {
+                        *revised_ptr.add(i) = requested;
+                    }
+                    S_OK
+                }
+                None => {
+                    // SAFETY: 同上。
+                    unsafe {
+                        *revised_ptr.add(i) = 0;
+                    }
+                    E_INVALIDARG
+                }
+            };
+            // SAFETY: pperrors 含 n 个槽；i < n。
+            unsafe {
+                *(*pperrors).add(i) = hr;
+            }
+        }
+        drop(inner);
+        Ok(())
+    }
+
+    /// `GetItemSamplingRate`：读 per-item 采样率；未单独设置时返回 0（= 沿用 group 周期）。
+    fn GetItemSamplingRate(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        ppdwsamplingrate: *mut *mut u32,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && ppdwsamplingrate.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        if n == 0 {
+            if !ppdwsamplingrate.is_null() {
+                // SAFETY: 调用方 out 指针；空操作写 null。
+                unsafe { *ppdwsamplingrate = core::ptr::null_mut() };
+            }
+            return Ok(());
+        }
+        // SAFETY: CoTaskMemAlloc rates[n]（checked_mul 防溢出）。
+        let rates_ptr = unsafe {
+            CoTaskMemAlloc(size_of::<u32>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<u32>()
+        };
+        if rates_ptr.is_null() {
+            return Err(Error::from(E_OUTOFMEMORY));
+        }
+        // SAFETY: ppdwsamplingrate 非空（上面校验）。
+        unsafe { *ppdwsamplingrate = rates_ptr };
+        let inner = locked(&self.inner);
+        for i in 0..n {
+            // SAFETY: phserver 含 dwcount 项；rates 数组 n 槽；i < n。
+            let h = unsafe { *phserver.add(i) };
+            // SAFETY: 同上。
+            unsafe {
+                match inner.items.get(&h) {
+                    Some(entry) => {
+                        *rates_ptr.add(i) = entry.sampling_rate_ms.unwrap_or(0);
+                        *(*pperrors).add(i) = S_OK;
+                    }
+                    None => {
+                        *rates_ptr.add(i) = 0;
+                        *(*pperrors).add(i) = E_INVALIDARG;
+                    }
+                }
+            }
+        }
+        drop(inner);
+        Ok(())
+    }
+
+    /// `ClearItemSamplingRate`：撤销 per-item 采样率，回落到 group 周期。
+    fn ClearItemSamplingRate(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        tracing::debug!(method = "ClearItemSamplingRate", count = n);
+        let mut inner = locked(&self.inner);
+        for i in 0..n {
+            // SAFETY: phserver 含 dwcount 项；i < n。
+            let h = unsafe { *phserver.add(i) };
+            let hr = match inner.items.get_mut(&h) {
+                Some(entry) => {
+                    entry.sampling_rate_ms = None;
+                    S_OK
+                }
+                None => E_INVALIDARG,
+            };
+            // SAFETY: pperrors 含 n 个槽；i < n。
+            unsafe {
+                *(*pperrors).add(i) = hr;
+            }
+        }
+        drop(inner);
+        Ok(())
+    }
+
+    /// `SetItemBufferEnable`：保存 per-item 缓冲开关。
+    ///
+    /// 本 server 没有独立的 item 缓冲（每次读取即取当前值），该开关只做如实保存/回读，
+    /// 不影响推送行为。
+    fn SetItemBufferEnable(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        pbenable: *const BOOL,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && pbenable.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        tracing::debug!(method = "SetItemBufferEnable", count = n);
+        let mut inner = locked(&self.inner);
+        for i in 0..n {
+            // SAFETY: phserver / pbenable 各含 dwcount 项；i < n。
+            let (h, enable) = unsafe { (*phserver.add(i), (*pbenable.add(i)).as_bool()) };
+            let hr = match inner.items.get_mut(&h) {
+                Some(entry) => {
+                    entry.buffer_enabled = enable;
+                    S_OK
+                }
+                None => E_INVALIDARG,
+            };
+            // SAFETY: pperrors 含 n 个槽；i < n。
+            unsafe {
+                *(*pperrors).add(i) = hr;
+            }
+        }
+        drop(inner);
+        Ok(())
+    }
+
+    /// `GetItemBufferEnable`：回读 per-item 缓冲开关。
+    fn GetItemBufferEnable(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        ppbenable: *mut *mut BOOL,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && ppbenable.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        if n == 0 {
+            if !ppbenable.is_null() {
+                // SAFETY: 调用方 out 指针；空操作写 null。
+                unsafe { *ppbenable = core::ptr::null_mut() };
+            }
+            return Ok(());
+        }
+        // SAFETY: CoTaskMemAlloc flags[n]（checked_mul 防溢出）。
+        let flags_ptr = unsafe {
+            CoTaskMemAlloc(size_of::<BOOL>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<BOOL>()
+        };
+        if flags_ptr.is_null() {
+            return Err(Error::from(E_OUTOFMEMORY));
+        }
+        // SAFETY: ppbenable 非空（上面校验）。
+        unsafe { *ppbenable = flags_ptr };
+        let inner = locked(&self.inner);
+        for i in 0..n {
+            // SAFETY: phserver 含 dwcount 项；flags 数组 n 槽；i < n。
+            let h = unsafe { *phserver.add(i) };
+            // SAFETY: 同上。
+            unsafe {
+                match inner.items.get(&h) {
+                    Some(entry) => {
+                        *flags_ptr.add(i) = BOOL::from(entry.buffer_enabled);
+                        *(*pperrors).add(i) = S_OK;
+                    }
+                    None => {
+                        *flags_ptr.add(i) = BOOL::from(false);
+                        *(*pperrors).add(i) = E_INVALIDARG;
+                    }
+                }
+            }
+        }
+        drop(inner);
+        Ok(())
+    }
+}
+
 impl IConnectionPointContainer_Impl for GroupObj_Impl {
     /// `EnumConnectionPoints`：本 group 只有一个连接点（`IOPCDataCallback`）。
     fn EnumConnectionPoints(&self) -> Result<IEnumConnectionPoints> {
@@ -2638,6 +2891,9 @@ mod tests {
                 data_type: VT_I4,
                 last_pushed: None,
                 deadband: None,
+                sampling_rate_ms: None,
+                last_eval: None,
+                buffer_enabled: true,
             },
         );
         inner.items.insert(
@@ -2649,6 +2905,9 @@ mod tests {
                 data_type: VT_R8,
                 last_pushed: None,
                 deadband: None,
+                sampling_rate_ms: None,
+                last_eval: None,
+                buffer_enabled: true,
             },
         );
         let (h_group, frames) = inner.snapshot_active_for_publish();
@@ -3706,5 +3965,110 @@ mod tests {
         // SAFETY: aio3 同进程；参数为标量。
         let cancel_id = unsafe { aio3.RefreshMaxAge(500, 777) }.expect("RefreshMaxAge");
         assert_ne!(cancel_id, 0, "应返回非 0 cancel id");
+    }
+
+    /// `IOPCItemSamplingMgt`：采样率设置/读取/清除、缓冲开关往返、未知 handle 拒绝。
+    #[test]
+    fn item_sampling_rate_and_buffer_enable() {
+        let g = new_group();
+        let h1 = add_item_raw(&g, "Random.Int4", 1);
+        let sm: IOPCItemSamplingMgt = g.cast().expect("QI IOPCItemSamplingMgt");
+
+        // 设置 250ms：revised 回传请求值。
+        let requested = [250u32];
+        let mut revised: *mut u32 = core::ptr::null_mut();
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: sm 同进程；数组/out 指针有效。
+        unsafe {
+            sm.SetItemSamplingRate(
+                1,
+                [h1].as_ptr(),
+                requested.as_ptr(),
+                &raw mut revised,
+                &raw mut errs,
+            )
+            .expect("SetItemSamplingRate");
+            assert_eq!(*errs, S_OK);
+            assert_eq!(*revised, 250, "revised = requested");
+            CoTaskMemFree(Some(revised.cast()));
+            CoTaskMemFree(Some(errs.cast()));
+        }
+
+        // 读取：250ms。
+        let mut got: *mut u32 = core::ptr::null_mut();
+        let mut errs2: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上；out 数组由 GetItemSamplingRate 分配。
+        unsafe {
+            sm.GetItemSamplingRate(1, [h1].as_ptr(), &raw mut got, &raw mut errs2)
+                .expect("GetItemSamplingRate");
+            assert_eq!(*errs2, S_OK);
+            assert_eq!(*got, 250, "应回读 250ms");
+            CoTaskMemFree(Some(got.cast()));
+            CoTaskMemFree(Some(errs2.cast()));
+        }
+
+        // 未知 handle → E_INVALIDARG。
+        let mut revised_bad: *mut u32 = core::ptr::null_mut();
+        let mut errs3: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            sm.SetItemSamplingRate(
+                1,
+                [9999u32].as_ptr(),
+                requested.as_ptr(),
+                &raw mut revised_bad,
+                &raw mut errs3,
+            )
+            .expect("SetItemSamplingRate unknown");
+            assert_eq!(*errs3, E_INVALIDARG);
+            CoTaskMemFree(Some(revised_bad.cast()));
+            CoTaskMemFree(Some(errs3.cast()));
+        }
+
+        // 清除 → 读回 0（= 沿用 group 周期）。
+        let mut errs4: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            sm.ClearItemSamplingRate(1, [h1].as_ptr(), &raw mut errs4)
+                .expect("ClearItemSamplingRate");
+            assert_eq!(*errs4, S_OK);
+            CoTaskMemFree(Some(errs4.cast()));
+        }
+        let mut got2: *mut u32 = core::ptr::null_mut();
+        let mut errs5: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            sm.GetItemSamplingRate(1, [h1].as_ptr(), &raw mut got2, &raw mut errs5)
+                .expect("GetItemSamplingRate after clear");
+            assert_eq!(*got2, 0, "清除后应为 0");
+            CoTaskMemFree(Some(got2.cast()));
+            CoTaskMemFree(Some(errs5.cast()));
+        }
+
+        // 缓冲开关往返：默认 true → 关 → 读 false。
+        let mut berrs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            sm.SetItemBufferEnable(
+                1,
+                [h1].as_ptr(),
+                [BOOL::from(false)].as_ptr(),
+                &raw mut berrs,
+            )
+            .expect("SetItemBufferEnable");
+            assert_eq!(*berrs, S_OK);
+            CoTaskMemFree(Some(berrs.cast()));
+        }
+        let mut flags: *mut BOOL = core::ptr::null_mut();
+        let mut berrs2: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            sm.GetItemBufferEnable(1, [h1].as_ptr(), &raw mut flags, &raw mut berrs2)
+                .expect("GetItemBufferEnable");
+            assert_eq!(*berrs2, S_OK);
+            assert!(!(*flags).as_bool(), "关闭后应回读 false");
+            CoTaskMemFree(Some(flags.cast()));
+            CoTaskMemFree(Some(berrs2.cast()));
+        }
     }
 }
