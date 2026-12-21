@@ -34,8 +34,28 @@ implemented, including all sub-methods.
 - **Per-item deadband**: `IOPCItemDeadbandMgt` overrides the group percentage for individual
   items; the scheduler applies it when deciding whether to push.
 - **Per-item sampling**: `IOPCItemSamplingMgt` sampling rates make the scheduler skip ticks
-  that are not yet due for that item (0 = follow the group rate). The buffer-enable flag is
-  stored and read back, but has no effect (there is no separate item buffer).
+  that are not yet due for that item (0 = follow the group rate). Requests faster than the
+  group update rate are revised up to the group rate (returned in `pdwRevisedSamplingRate`).
+  The buffer-enable flag is stored and read back, but has no effect (there is no separate item
+  buffer).
+- **Item definitions**: `AddItems` / `ValidateItems` accept only the canonical data type (or 0)
+  — requested type conversion, access paths and blobs are not supported and are rejected
+  per-item with `OPC_E_BADTYPE` / `OPC_E_UNKNOWNPATH` / `E_INVALIDARG` instead of being
+  silently ignored.
+- **RemoveGroup**: `bForce=FALSE` leaves a non-empty group in place and returns the successful
+  informational code `OPC_S_INUSE`; `bForce=TRUE` removes it. `RemovePublicGroup` follows the
+  same in-use check.
+- **Item properties**: the four required properties (DATATYPE / VALUE / QUALITY /
+  ACCESS_RIGHTS) plus `EU_TYPE` / `LOW_EU` / `HIGH_EU` when the data source declares an
+  `item_range`. Other optional standard properties (EU units, description, timestamp, scan
+  rate, …) are not implemented.
+- **Device vs cache**: `dwSource`/`dwMaxAge` are currently ignored; reads always come from the
+  live data source (there is no server-side cache). This is a read-time data-source design
+  limitation, not a cache implementation.
+- **Refresh2**: always completes asynchronously with `OnDataChange`; an empty group yields
+  `count=0`.
+- **Locale**: `IOPCCommon` accepts locale 0 (system default) and 1033 (en-US); error strings
+  and property descriptions are English.
 - **Browse filters**: `IOPCBrowseServerAddressSpace::BrowseOPCItemIDs` honours
   `szFilterCriteria` (case-insensitive substring), `vtDataTypeFilter` and
   `dwAccessRightsFilter`.
@@ -47,8 +67,9 @@ implemented, including all sub-methods.
 - **Public groups**: `MoveToPublic` marks a group public in a process-wide registry, so
   `IOPCServerPublicGroups::GetPublicGroupByName` works across `ServerObj` instances (one per
   client under DCOM). The registry is populated by the creating `ServerObj` (which owns the
-  group reference) and cleared on `RemoveGroup` / `ServerObj` drop — groups created by
-  `CloneGroup` are not registered, so `MoveToPublic` on them returns `E_FAIL`.
+  group reference) and cleared on `RemoveGroup` / `ServerObj` drop. `CloneGroup` products are
+  registered back to the creating `ServerObj` as well (visible in `GetGroupByName` /
+  `CreateGroupEnumerator` / `GetStatus`, removable via `RemoveGroup`, and can become public).
 - **Shutdown**: `Ctrl+C` / `Ctrl+Break` / console close triggers
   [`shutdown::wait_for_shutdown`](../opc-da-server/src/shutdown.rs), which broadcasts
   `IOPCShutdown::ShutdownRequest` to every advised client and then revokes the class object.
