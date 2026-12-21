@@ -95,9 +95,9 @@ mod tests {
     use opc_da_client::bindings::comn::{IOPCCommon, IOPCShutdown};
     use opc_da_client::bindings::da::{IOPCServer, OPC_STATUS_RUNNING};
     use windows::Win32::System::Com::{
-        CLSCTX_LOCAL_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoRegisterClassObject,
-        CoResumeClassObjects, CoRevokeClassObject, CoTaskMemFree, IConnectionPointContainer,
-        REGCLS_MULTIPLEUSE, REGCLS_SUSPENDED,
+        CLSCTX_LOCAL_SERVER, CoCreateInstance, CoGetPSClsid, CoIncrementMTAUsage,
+        CoRegisterClassObject, CoResumeClassObjects, CoRevokeClassObject, CoTaskMemFree,
+        IConnectionPointContainer, REGCLS_MULTIPLEUSE, REGCLS_SUSPENDED,
     };
 
     /// 自激活测试：同进程 `CoRegisterClassObject` + `CoCreateInstance` 命中，
@@ -106,6 +106,18 @@ mod tests {
     fn self_activate_via_coregister() {
         unsafe {
             CoIncrementMTAUsage().expect("CoIncrementMTAUsage");
+
+            // CI runners do not install OPC Core Components, so the OPC custom-interface
+            // proxy/stub is absent. `CoCreateInstance` then fails with
+            // "Failed to find proxy registration for IID ..." (0x80004002), which is an
+            // environment limitation rather than a server bug. Skip only that case.
+            if CoGetPSClsid(&<IOPCServer as windows::core::Interface>::IID).is_err() {
+                eprintln!(
+                    "skipping self_activate_via_coregister: OPC proxy/stub not registered \
+                     (install OPC Core Components to run this test)"
+                );
+                return;
+            }
 
             let factory: IClassFactory = Factory::default_sim().into();
             let cookie = CoRegisterClassObject(
