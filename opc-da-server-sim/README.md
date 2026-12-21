@@ -44,6 +44,15 @@ cargo build -p opc-da-server-sim
 cargo build -p opc-da-server-sim --release
 ```
 
+## OPC DA 协议覆盖
+
+本示例基于 `opc-da-server`，协议范围与库一致：
+
+- **支持**：OPC DA **2.0 / 3.0 Custom Interfaces**（Data Access）。
+- **不支持**：OPC DA **1.0** 的 `IOPCAsyncIO` / `IDataObject`；OPC DA Automation / XML DA / A&E 不在范围内。
+- 当前注册仍包含 `CATID_OPCDAServer10/20/30`；其中 DA 1.0 CATID 与实际接口不一致（已知注册表问题，不代表 DA 1.0 兼容）。以 DA 2.0/3.0 client 连接为准。
+- DA 2.0/3.0 接口方法完整，但仍有语义限制（cache/device、max-age、类型转换、locale 等，详见库 README 的 *Behaviour notes*）。
+
 ## 注册（需管理员）
 
 OPC DA server 是 out-of-process COM server，client 经 ProgID/CLSID 通过 SCM 激活，必须先注册：
@@ -54,8 +63,8 @@ target\debug\opc-da-server-sim.exe /RegServer      # 写 HKCR（CLSID/ProgID/CAT
 target\debug\opc-da-server-sim.exe /UnregServer    # 清注册项（幂等）
 ```
 
-注册后，标准 OPC client（Kepware / Matrikon / Graybox / Prosys / Takebishi / `opc-cli`）即可枚举到
-`opc-da-rs OPC DA Simulation Server` 并 browse / read / write / subscribe。
+注册后，支持 OPC DA **2.0/3.0** 的标准 OPC client（Kepware / Matrikon / Graybox / Prosys / Takebishi / `opc-cli`）即可枚举到
+`opc-da-rs OPC DA Simulation Server` 并 browse / read / write / subscribe。仅 DA 1.0 的 legacy client 不受支持。
 
 ## 运行
 
@@ -153,6 +162,8 @@ OPC client 手测（browse / read / write / subscribe）。
 
 ## 已知限制
 
+- **DA 1.0**：不支持 `IOPCAsyncIO` / `IDataObject`；请使用 DA 2.0/3.0 client。
+- **cache/device 语义**：`dwSource` / `dwMaxAge` 当前忽略（read-time 数据源，无服务端缓存）；详见 `opc-da-server` README。
 - **远程 DCOM 激活**：跨机连接需 `OPCproxy.dll` + server 以 Windows Service / RunAs 方式运行
   （console EXE 仅本机激活）。本机 e2e 不涉及。
 - **`/RegServer` 需管理员**：写 `HKLM` / `HKCR`。

@@ -15,11 +15,13 @@
 //! **仅 Windows**——OPC DA server 基于 COM/DCOM。非 Windows 编译给出单条
 //! `compile_error!`。
 //!
-//! ## 状态
+//! ## 协议范围
 //!
-//! COM 地基 + Server/Group 多接口 + flat/hierarchical 浏览 + 订阅推送（统一调度）+ 注册
-//! 已实装；部分 client 用的接口方法仍为 `E_NOTIMPL`（见各处 `TODO(后续阶段)`）。设计参见
-//! `docs/superpowers/specs/2026-08-02-opc-da-server-design.md`。
+//! 实现 OPC DA **2.0 / 3.0 Custom Interfaces (Data Access)**，列出的 DA2/3 接口方法均非
+//! `E_NOTIMPL`。**不支持 DA 1.0** 的 `IOPCAsyncIO` / `IDataObject`（当前 CATID 注册仍含
+//! `CATID_OPCDAServer10`，这是已知注册表不一致，不代表 DA 1.0 兼容）；OPC DA Automation /
+//! XML DA / A&E 不在范围内。cache/device、max-age、类型转换、locale 等语义限制与精确覆盖
+//! 矩阵见 crate `README.md` 的 *Protocol coverage*。
 
 #![allow(unsafe_code)]
 // `#[implement]` 宏展开的 COM 胶水（`_Impl`/`_Vtbl`）触发若干 pedantic lints——crate 级统一

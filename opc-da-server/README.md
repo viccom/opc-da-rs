@@ -8,6 +8,41 @@ Native OPC DA **Custom Server** library for Rust — implement OPC DA servers as
 >
 > **Platform**: Windows only (COM/DCOM). Reuses `opc-da-client` frozen bindings / `com_utils` / `typedefs` (zero changes to client logic).
 
+## Protocol coverage
+
+This library implements **OPC DA Custom Interfaces (Data Access)**, versions **2.0 and 3.0**.
+It is not an OPC DA 1.0-complete server and does not claim OPC Foundation
+certification; coverage below is interface/method level plus the tested semantics in this
+repository.
+
+| OPC DA spec | Status |
+| :--- | :--- |
+| **1.0 Custom Interfaces** | **Not supported.** `IOPCAsyncIO` and `IDataObject` are not implemented, so DA 1.0-only clients cannot connect. The current CATID list still includes `CATID_OPCDAServer10` for enumeration compatibility — this is a **known registration inconsistency**, not a DA 1.0 compliance claim; removing that CATID is the intended follow-up if DA 1.0 is out of scope. |
+| **2.0 Custom Interfaces** | **Implemented**: `IOPCServer`, `IOPCItemMgt`, `IOPCSyncIO`, `IOPCGroupStateMgt`, `IOPCAsyncIO2`, `IOPCServerPublicGroups`, `IOPCPublicGroupStateMgt`, `IOPCBrowseServerAddressSpace`, `IOPCItemProperties`, `IOPCCommon`, `IOPCShutdown`, `IOPCDataCallback` / connection points. See limitations below. |
+| **3.0 Custom Interfaces** | **Implemented**: `IOPCSyncIO2`, `IOPCAsyncIO3`, `IOPCGroupStateMgt2`, `IOPCItemDeadbandMgt`, `IOPCItemSamplingMgt`, `IOPCBrowse`, `IOPCItemIO`. See limitations below. |
+| **OPC DA Automation / XML DA / A&E** | **Out of scope** (not implemented). |
+
+All methods of the DA 2.0/3.0 **server-side** custom interfaces listed below are implemented;
+there are no intentional `E_NOTIMPL` paths in them. Callback interfaces (`IOPCDataCallback`,
+`IOPCShutdown`) are invoked by the server through connection points. Remaining differences are
+semantic/compatibility limitations, not missing methods:
+
+- `OPC_DS_CACHE` / `OPC_DS_DEVICE` and `dwMaxAge` are ignored; reads are always live
+  (read-time data source, no server-side cache).
+- Requested data-type conversion, access paths and blobs are rejected per item.
+- Locale support is limited to 0 (system default) and 1033 (en-US); strings are English.
+- `CreateGroupEnumerator` supports only `IID_IEnumString`; `IID_IEnumUnknown` returns
+  `E_NOINTERFACE`.
+- `IOPCBrowse` ignores `szVendorFilter` (no vendor-specific namespace); invalid
+  filter/direction values may be treated permissively.
+- Optional item properties are limited to `TIMESTAMP`, `SCAN_RATE`, `DESCRIPTION`,
+  `EU_UNITS`, `EU_TYPE`, `LOW_EU`, `HIGH_EU`; other standard optional properties are not
+  exposed.
+- `GetStatus::dwBandWidth` is an estimate derived from group rates/active item counts, not a
+  measured value.
+
+These limits are also summarized under *Behaviour notes* below.
+
 ## Implemented COM interfaces
 
 | Host | Interfaces |
@@ -16,9 +51,9 @@ Native OPC DA **Custom Server** library for Rust — implement OPC DA servers as
 | Group object | `IOPCItemMgt` (incl. SetDatatypes / CreateEnumerator), `IOPCGroupStateMgt` (incl. CloneGroup), `IOPCPublicGroupStateMgt` (GetState / MoveToPublic), `IOPCGroupStateMgt2` (SetKeepAlive / GetKeepAlive), `IOPCSyncIO`, `IOPCSyncIO2` (ReadMaxAge / WriteVQT), `IOPCAsyncIO2` (Read / Write / Refresh2 / Cancel2 / SetEnable / GetEnable), `IOPCAsyncIO3` (ReadMaxAge / WriteVQT / RefreshMaxAge), `IOPCItemDeadbandMgt` (per-item deadband), `IOPCItemSamplingMgt` (per-item sampling rate / buffer flag), `IConnectionPointContainer` (IOPCDataCallback, incl. EnumConnectionPoints) |
 | Infrastructure | `IClassFactory` (LockServer → CoAddRef/ReleaseServerProcess), `IEnumString`, `IEnumConnectionPoints`, `IEnumOPCItemAttributes`, `IConnectionPoint` |
 
-Not implemented at all: `IOPCAsyncIO` (DA 1.0) / `IDataObject`, and `IClassFactory`
-aggregation. Every other DA 1.0-3.0 interface a custom server is expected to expose is
-implemented, including all sub-methods.
+`IClassFactory` aggregation is not supported (returns `CLASS_E_NOAGGREGATION`). The only
+missing OPC DA custom interfaces are `IOPCAsyncIO` / `IDataObject` (the DA 1.0 pair described
+in *Protocol coverage*); every method of the DA 2.0/3.0 interfaces above is implemented.
 
 ## Behaviour notes
 

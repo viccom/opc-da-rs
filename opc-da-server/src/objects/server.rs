@@ -1,8 +1,9 @@
 //! Server 对象——OPC DA Server COM 对象。
 //!
-//! 实现 5 接口：`IOPCServer` / `IOPCCommon` / `IConnectionPointContainer` /
-//! `IOPCItemProperties` / `IOPCBrowseServerAddressSpace`。前 4 个是 client（`v2::Server::
-//! try_from`）connect 时强制 cast 的；`IOPCBrowseServerAddressSpace` 供 client browse 时 QI。
+//! 实现 OPC DA 2.0/3.0 Server 侧接口：`IOPCServer` / `IOPCCommon` /
+//! `IConnectionPointContainer` / `IOPCItemProperties` / `IOPCBrowseServerAddressSpace` /
+//! `IOPCServerPublicGroups` / `IOPCItemIO` / `IOPCBrowse`。不实现 DA 1.0 的
+//! `IOPCAsyncIO` / `IDataObject`；精确协议覆盖见 crate `README.md` 的 *Protocol coverage*。
 //!
 //! `IOPCServer`：`AddGroup` / `RemoveGroup` / `GetStatus`（group_count 接实际计数）/
 //! `GetGroupByName` / `CreateGroupEnumerator` / `GetErrorString` 已实装。
@@ -13,7 +14,7 @@
 //! `IOPCBrowseServerAddressSpace`（M6）：flat 命名空间 browse（`QueryOrganization` /
 //! `BrowseOPCItemIDs` / `GetItemID` / `ChangeBrowsePosition` / `BrowseAccessPaths`）已实装。
 //! `IOPCItemProperties`（M7a）：`QueryAvailableProperties` / `GetItemProperties` /
-//! `LookupItemIDs` 已实装（DATATYPE/VALUE/QUALITY/ACCESS_RIGHTS 4 property）。
+//! `LookupItemIDs` 已实装（必需 4 属性 + TIMESTAMP/可选 EU/description/units/scan rate）。
 //! `IOPCCommon`（M7b）：`GetErrorString` 已实装（HRESULT→描述串）；
 //! `SetLocaleID` / `GetLocaleID` / `QueryAvailableLocaleIDs` / `SetClientName` 简化实装。
 

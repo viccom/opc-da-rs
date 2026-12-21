@@ -13,7 +13,7 @@ This repository is a Cargo workspace with six crates:
 | **[`opc-cli`](./opc-cli/)** | client | Interactive TUI application (`ratatui` + `crossterm`). |
 | **[`opc-da-desktop`](./opc-da-desktop/)** | client | Tauri 2 desktop GUI (React + TypeScript) for browsing / subscribing / writing. ([README](./opc-da-desktop/README.md)) |
 | **[`opc-da-client`](./opc-da-client/)** | client | Async OPC DA library — `OpcProvider` trait + native `windows-rs` COM backend, shared by both clients. ([README](./opc-da-client/README.md)) |
-| **[`opc-da-server`](./opc-da-server/)** | server | OPC DA Server COM library — `IOPCServer` / `Group` / `ItemMgt` / `SyncIO` / `AsyncIO2` / `Browse` / `ItemProperties` + global push scheduler + GIT cross-apartment callback. |
+| **[`opc-da-server`](./opc-da-server/)** | server | OPC DA **2.0/3.0 Custom Interfaces** server library (`IOPCServer` / `Group` / `ItemMgt` / `SyncIO` / `AsyncIO2` / `Browse` / `ItemProperties`); DA 1.0 (`IOPCAsyncIO` / `IDataObject`) not supported. + global push scheduler + GIT cross-apartment callback. |
 | **[`opc-da-server-sim`](./opc-da-server-sim/)** | server | Simulation server (drop-in for `Matrikon.OPC.Simulation`), x64 + x86. ([README](./opc-da-server-sim/README.md)) |
 | **[`opc-da-client-test`](./opc-da-client-test/)** | test | End-to-end test harness driving `opc-da-client` against `opc-da-server` / `opc-da-server-sim`. |
 
@@ -24,7 +24,7 @@ Further reading: high-level map in **[ARCHITECTURE_DIAGRAM.md](./ARCHITECTURE_DI
 The project is structured as a Cargo workspace spanning both sides of OPC DA:
 
 - **Clients** (`opc-cli`, `opc-da-desktop`) sit on top of the **`opc-da-client`** library — a native Windows COM library (`windows-rs`) that abstracts OPC DA through an async trait (`OpcProvider`), generic over `ServerConnector` for easy mocking.
-- **Servers** (`opc-da-server-sim`) sit on top of the **`opc-da-server`** library — a native OPC DA Server COM implementation (`IOPCServer` / `Group` / `SyncIO` / `AsyncIO2` / `Browse` …) with a global push scheduler and Global Interface Table (GIT) cross-apartment callback, so STA clients (PsOPCClient, Prosys) receive `OnDataChange` without `RPC_E_WRONG_THREAD`.
+- **Servers** (`opc-da-server-sim`) sit on top of the **`opc-da-server`** library — a native OPC DA **2.0/3.0 Custom Interfaces** server implementation (`IOPCServer` / `Group` / `SyncIO` / `AsyncIO2` / `Browse` …) with a global push scheduler and Global Interface Table (GIT) cross-apartment callback, so STA clients (PsOPCClient, Prosys) receive `OnDataChange` without `RPC_E_WRONG_THREAD`. OPC DA 1.0 (`IOPCAsyncIO` / `IDataObject`) and OPC DA Automation / XML DA / A&E are not implemented; see [`opc-da-server/README.md`](./opc-da-server/README.md#protocol-coverage) for the exact coverage matrix.
 
 See **[opc-da-client/architecture.md](./opc-da-client/architecture.md)** for the full client design, and **[opc-da-server-sim/README.md](./opc-da-server-sim/README.md)** for the server-side wiring.
 

@@ -13,7 +13,7 @@
 | **[`opc-cli`](./opc-cli/)** | 客户端 | 交互式 TUI 应用（`ratatui` + `crossterm`）。 |
 | **[`opc-da-desktop`](./opc-da-desktop/)** | 客户端 | Tauri 2 桌面 GUI（React + TypeScript），用于浏览 / 订阅 / 写入。（[README](./opc-da-desktop/README.md)） |
 | **[`opc-da-client`](./opc-da-client/)** | 客户端 | 异步 OPC DA 库——`OpcProvider` trait + 原生 `windows-rs` COM 后端，两个客户端共用。（[README](./opc-da-client/README.zh-CN.md)） |
-| **[`opc-da-server`](./opc-da-server/)** | 服务器 | OPC DA Server COM 库——`IOPCServer` / `Group` / `ItemMgt` / `SyncIO` / `AsyncIO2` / `Browse` / `ItemProperties` + 全局推送调度器 + GIT 跨 apartment 回调。 |
+| **[`opc-da-server`](./opc-da-server/)** | 服务器 | OPC DA **2.0/3.0 Custom Interfaces** 服务端库（`IOPCServer` / `Group` / `ItemMgt` / `SyncIO` / `AsyncIO2` / `Browse` / `ItemProperties`）；不支持 DA 1.0（`IOPCAsyncIO` / `IDataObject`）。+ 全局推送调度器 + GIT 跨 apartment 回调。 |
 | **[`opc-da-server-sim`](./opc-da-server-sim/)** | 服务器 | 仿真服务器（对标 `Matrikon.OPC.Simulation`），x64 + x86。（[README](./opc-da-server-sim/README.md)） |
 | **[`opc-da-client-test`](./opc-da-client-test/)** | 测试 | 端到端测试程序，驱动 `opc-da-client` 对接 `opc-da-server` / `opc-da-server-sim`。 |
 
@@ -24,7 +24,7 @@
 本项目以 Cargo 工作区组织，横跨 OPC DA 的客户端与服务器两侧：
 
 - **客户端**（`opc-cli`、`opc-da-desktop`）基于 **`opc-da-client`** 库——原生 Windows COM 库（`windows-rs`），通过 async trait（`OpcProvider`）抽象 OPC DA 通信，泛型于 `ServerConnector` 便于 mock。
-- **服务器**（`opc-da-server-sim`）基于 **`opc-da-server`** 库——原生 OPC DA Server COM 实现（`IOPCServer` / `Group` / `SyncIO` / `AsyncIO2` / `Browse`…），含全局推送调度器与 Global Interface Table（GIT）跨 apartment 回调，让 STA 客户端（PsOPCClient、Prosys）收 `OnDataChange` 不报 `RPC_E_WRONG_THREAD`。
+- **服务器**（`opc-da-server-sim`）基于 **`opc-da-server`** 库——原生 OPC DA **2.0/3.0 Custom Interfaces** 服务端实现（`IOPCServer` / `Group` / `SyncIO` / `AsyncIO2` / `Browse`…），含全局推送调度器与 Global Interface Table（GIT）跨 apartment 回调，让 STA 客户端（PsOPCClient、Prosys）收 `OnDataChange` 不报 `RPC_E_WRONG_THREAD`。不支持 OPC DA 1.0（`IOPCAsyncIO` / `IDataObject`）以及 OPC DA Automation / XML DA / A&E；精确覆盖矩阵见 [`opc-da-server/README.md`](./opc-da-server/README.md#protocol-coverage)。
 
 完整客户端设计见 **[opc-da-client/architecture.md](./opc-da-client/architecture.md)**，服务器侧接线见 **[opc-da-server-sim/README.md](./opc-da-server-sim/README.md)**。
 
