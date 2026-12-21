@@ -9,14 +9,10 @@
 //! 已返回条数"即可继续——不需要服务端会话表，也就没有租约/泄漏问题。分隔符用不可见的
 //! U+001F，不会与 item id 冲突。
 
-use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
-use windows::Win32::System::Variant::{VARIANT, VT_I2, VT_I4};
+use windows::Win32::System::Variant::VARIANT;
 use windows::core::HRESULT;
 
-use crate::data_source::{DataSource, NsNode, NsOrganization, variant_i2, variant_i4};
-use opc_da_client::bindings::da::{
-    OPC_PROPERTY_ACCESS_RIGHTS, OPC_PROPERTY_DATATYPE, OPC_PROPERTY_QUALITY, OPC_PROPERTY_VALUE,
-};
+use crate::data_source::{DataSource, NsNode, NsOrganization};
 
 /// `OPC_BROWSE_FILTER_ALL`（branch + leaf）。语义上是"既非 BRANCHES 也非 ITEMS"的默认分支，
 /// 没有显式比较点，保留供测试/文档引用。
@@ -136,18 +132,13 @@ pub struct PropValue {
     pub hr: HRESULT,
 }
 
-/// 本 server 内置的 4 个属性 id（`prop_ids` 为空时返回这 4 个）。
-const BUILTIN_PROPERTY_IDS: [u32; 4] = [
-    OPC_PROPERTY_DATATYPE,
-    OPC_PROPERTY_VALUE,
-    OPC_PROPERTY_QUALITY,
-    OPC_PROPERTY_ACCESS_RIGHTS,
-];
-
 /// 计算 `item_id` 在 `prop_ids` 上的属性取值；`prop_ids` 为空 = 全部内置属性。
 ///
-/// 顺序与 `prop_ids` 一致（空时为内置顺序）。`with_values = false` 时只返回元数据
-/// （`value` 为 `VT_EMPTY`），对应 `IOPCBrowse` 的 `bReturnPropertyValues = FALSE`。
+/// 元数据（id / vt / 描述）与取值都来自 [`crate::objects::item_properties`]（与
+/// `IOPCItemProperties` 同源）。顺序与 `prop_ids` 一致（空时为内置顺序）。
+/// `with_values = false` 时 `value` 为 `VT_EMPTY`、`hr` 仍按 id 判定，对应
+/// `IOPCBrowse` 的 `bReturnPropertyValues = FALSE`。未知 item → 空列表（调用方据此给
+/// `E_INVALIDARG`）。
 #[must_use]
 pub fn property_values(
     ds: &dyn DataSource,
@@ -155,9 +146,13 @@ pub fn property_values(
     prop_ids: &[u32],
     with_values: bool,
 ) -> Vec<PropValue> {
+    use crate::objects::item_properties::{
+        BUILTIN_PROPERTY_IDS, builtin_specs, find_spec, property_value,
+    };
     let Some(meta) = ds.item_meta(item_id) else {
         return Vec::new();
     };
+    let specs = builtin_specs(meta);
     let ids: &[u32] = if prop_ids.is_empty() {
         &BUILTIN_PROPERTY_IDS
     } else {
@@ -170,42 +165,18 @@ pub fn property_values(
     } else {
         (VARIANT::default(), 0u16)
     };
-    let rights = if meta.writable { 3i32 } else { 1 }; // readable=1 | writable=2
     ids.iter()
         .map(|&id| {
-            let (vt, description, value, hr) = match id {
-                OPC_PROPERTY_DATATYPE => (
-                    VT_I2.0,
-                    "Data type",
-                    if with_values {
-                        variant_i2(meta.data_type.0.cast_signed())
-                    } else {
-                        VARIANT::default()
-                    },
-                    S_OK,
-                ),
-                OPC_PROPERTY_VALUE => (meta.data_type.0, "Value", read_v.clone(), S_OK),
-                OPC_PROPERTY_QUALITY => (
-                    VT_I2.0,
-                    "Quality",
-                    if with_values {
-                        variant_i2(read_q.cast_signed())
-                    } else {
-                        VARIANT::default()
-                    },
-                    S_OK,
-                ),
-                OPC_PROPERTY_ACCESS_RIGHTS => (
-                    VT_I4.0,
-                    "Access Rights",
-                    if with_values {
-                        variant_i4(rights)
-                    } else {
-                        VARIANT::default()
-                    },
-                    S_OK,
-                ),
-                _ => (0, "", VARIANT::default(), E_INVALIDARG),
+            let (vt, description) = match find_spec(&specs, id) {
+                Some(s) => (s.vt, s.description),
+                None => (0, ""),
+            };
+            let (value, hr) = if with_values {
+                property_value(id, meta, &read_v, read_q)
+            } else {
+                // 不带值：hr 仍按 id 判定（未知 id → E_INVALIDARG），value 保持 VT_EMPTY。
+                let (_, hr) = property_value(id, meta, &VARIANT::default(), 0);
+                (VARIANT::default(), hr)
             };
             PropValue {
                 id,
@@ -222,6 +193,9 @@ pub fn property_values(
 mod tests {
     use super::*;
     use crate::data_source::SimDataSource;
+    use opc_da_client::bindings::da::{OPC_PROPERTY_DATATYPE, OPC_PROPERTY_VALUE};
+    use windows::Win32::Foundation::E_INVALIDARG;
+    use windows::Win32::System::Variant::{VT_I2, VT_I4};
 
     fn flat() -> SimDataSource {
         SimDataSource::new()

@@ -29,7 +29,7 @@ use windows::Win32::System::Com::{
     CoTaskMemAlloc, CoTaskMemFree, IConnectionPoint, IConnectionPointContainer,
     IConnectionPointContainer_Impl, IEnumConnectionPoints, IEnumString,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_I2, VT_I4};
+use windows::Win32::System::Variant::VARIANT;
 use windows::core::{
     BOOL, Error, GUID, HRESULT, IUnknown, Interface, OutRef, PCWSTR, PWSTR, Result, implement,
 };
@@ -41,16 +41,14 @@ use opc_da_client::bindings::da::{
     IOPCServer_Impl, IOPCServerPublicGroups, IOPCServerPublicGroups_Impl, OPC_BRANCH,
     OPC_BROWSE_DOWN, OPC_BROWSE_HASCHILDREN, OPC_BROWSE_TO, OPC_BROWSE_UP, OPC_ENUM_ALL,
     OPC_ENUM_ALL_CONNECTIONS, OPC_ENUM_PRIVATE, OPC_ENUM_PRIVATE_CONNECTIONS, OPC_ENUM_PUBLIC,
-    OPC_ENUM_PUBLIC_CONNECTIONS, OPC_LEAF, OPC_NS_FLAT, OPC_NS_HIERARCHIAL,
-    OPC_PROPERTY_ACCESS_RIGHTS, OPC_PROPERTY_DATATYPE, OPC_PROPERTY_QUALITY, OPC_PROPERTY_VALUE,
-    OPC_READABLE, OPC_STATUS_RUNNING, OPC_WRITEABLE, tagOPCBROWSEDIRECTION, tagOPCBROWSEELEMENT,
-    tagOPCBROWSEFILTER, tagOPCBROWSETYPE, tagOPCENUMSCOPE, tagOPCITEMPROPERTIES,
-    tagOPCITEMPROPERTY, tagOPCITEMVQT, tagOPCNAMESPACETYPE, tagOPCSERVERSTATUS,
+    OPC_ENUM_PUBLIC_CONNECTIONS, OPC_LEAF, OPC_NS_FLAT, OPC_NS_HIERARCHIAL, OPC_PROPERTY_QUALITY,
+    OPC_PROPERTY_VALUE, OPC_READABLE, OPC_STATUS_RUNNING, OPC_WRITEABLE, tagOPCBROWSEDIRECTION,
+    tagOPCBROWSEELEMENT, tagOPCBROWSEFILTER, tagOPCBROWSETYPE, tagOPCENUMSCOPE,
+    tagOPCITEMPROPERTIES, tagOPCITEMPROPERTY, tagOPCITEMVQT, tagOPCNAMESPACETYPE,
+    tagOPCSERVERSTATUS,
 };
 
-use crate::data_source::{
-    DataSource, NsNode, NsOrganization, now_filetime, variant_i2, variant_i4,
-};
+use crate::data_source::{DataSource, NsNode, NsOrganization, now_filetime};
 use crate::objects::group::GroupInner;
 use crate::objects::{ConnectionPoint, GroupObj, StringEnum, pwstr_to_string};
 
@@ -652,14 +650,9 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
             .data_source
             .item_meta(&item_id)
             .ok_or_else(|| Error::from(E_INVALIDARG))?;
-        // 4 property: DATATYPE / VALUE / QUALITY / ACCESS_RIGHTS。
-        // (id, property 值的 VT, 描述)
-        let props: [(u32, u16, &str); 4] = [
-            (OPC_PROPERTY_DATATYPE, VT_I2.0, "Data type"),
-            (OPC_PROPERTY_VALUE, meta.data_type.0, "Value"),
-            (OPC_PROPERTY_QUALITY, VT_I2.0, "Quality"),
-            (OPC_PROPERTY_ACCESS_RIGHTS, VT_I4.0, "Access Rights"),
-        ];
+        // 4 property: DATATYPE / VALUE / QUALITY / ACCESS_RIGHTS——元数据单一来源
+        // （与 IOPCBrowse 的属性块同源，见 item_properties 模块）。
+        let props = crate::objects::item_properties::builtin_specs(meta);
         let n = props.len();
         // SAFETY: CoTaskMemAlloc 3 数组（ids/descs/vts），所有权交 client。checked_mul 防
         // 32 位 wrapping 溢出（dwcount 经 client 传入，32 位 usize 下 size_of*n 可能 wrap
@@ -697,14 +690,18 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
             }
             return Err(E_OUTOFMEMORY.into());
         }
-        for (i, (id, vt, desc)) in props.iter().enumerate() {
+        for (i, spec) in props.iter().enumerate() {
             // SAFETY: ids_ptr / vts_ptr 各 n 槽；i < n。
             unsafe {
-                *ids_ptr.add(i) = *id;
-                *vts_ptr.add(i) = *vt;
+                *ids_ptr.add(i) = spec.id;
+                *vts_ptr.add(i) = spec.vt;
             }
             // desc → wide（CoTaskMemAlloc，所有权交 client）。
-            let w: Vec<u16> = desc.encode_utf16().chain(std::iter::once(0)).collect();
+            let w: Vec<u16> = spec
+                .description
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             // SAFETY: 分配 w.len()*2 字节。
             let dptr = unsafe { CoTaskMemAlloc(w.len() * 2) }.cast::<u16>();
             if dptr.is_null() {
@@ -736,7 +733,6 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
         Ok(())
     }
 
-    #[allow(clippy::cast_possible_wrap)] // VT/quality 值小，u16→i16 安全
     fn GetItemProperties(
         &self,
         szitemid: &PCWSTR,
@@ -780,17 +776,12 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
             return Err(E_OUTOFMEMORY.into());
         }
         let (read_v, read_q, _) = self.data_source.read(&item_id);
-        let rights = if meta.writable { 3i32 } else { 1 }; // readable=1 | writable=2
         for i in 0..n {
             // SAFETY: pdwpropertyids 含 dwcount 个 u32；i < n。
             let pid = unsafe { *pdwpropertyids.add(i) };
-            let (v, hr) = match pid {
-                OPC_PROPERTY_DATATYPE => (variant_i2(meta.data_type.0 as i16), S_OK),
-                OPC_PROPERTY_VALUE => (read_v.clone(), S_OK),
-                OPC_PROPERTY_QUALITY => (variant_i2(read_q as i16), S_OK),
-                OPC_PROPERTY_ACCESS_RIGHTS => (variant_i4(rights), S_OK),
-                _ => (VARIANT::default(), E_INVALIDARG),
-            };
+            // 取值与 IOPCBrowse 属性块同源（item_properties）；未知 id → VT_EMPTY + E_INVALIDARG。
+            let (v, hr) =
+                crate::objects::item_properties::property_value(pid, meta, &read_v, read_q);
             // SAFETY: values_ptr / errors_ptr 各 n 槽（CoTaskMemAlloc 未初始化裸内存）；i < n。
             // VARIANT 有 Drop（VariantClear）——必须 ptr::write（纯 memcpy，不 drop 目的地）；
             // 用 `*p = v` 会先对目的地跑 Drop → VariantClear(未初始化垃圾 vt) → 若垃圾 vt 是
@@ -2747,5 +2738,246 @@ mod tests {
         // 测试释放一次（若 server 已提前释放，这里会 double free）。
         // SAFETY: 指针由本测试分配且未被 server 释放。
         unsafe { CoTaskMemFree(Some(cp.0.cast())) };
+    }
+
+    // ── C3 特征测试：重构前锁住 IOPCItemProperties 三方法的现状 ─────────────
+
+    /// 测试辅助：调 `GetItemProperties` 并把结果按值拷出（深拷贝 VARIANT），释放 COM 内存。
+    fn read_props(
+        server: &IOPCItemProperties,
+        item: &str,
+        pids: &[u32],
+    ) -> (Vec<VARIANT>, Vec<HRESULT>) {
+        let idw = wide(item);
+        let mut values: *mut VARIANT = core::ptr::null_mut();
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: server 同进程；ids/out 指针有效；out 数组由 server 分配、本函数释放。
+        unsafe {
+            server
+                .GetItemProperties(
+                    PCWSTR(idw.as_ptr()),
+                    u32::try_from(pids.len()).unwrap_or(u32::MAX),
+                    pids.as_ptr(),
+                    &raw mut values,
+                    &raw mut errs,
+                )
+                .expect("GetItemProperties");
+            let vs: Vec<VARIANT> = (0..pids.len()).map(|i| (*values.add(i)).clone()).collect();
+            let es: Vec<HRESULT> = (0..pids.len()).map(|i| *errs.add(i)).collect();
+            for i in 0..pids.len() {
+                let _ = windows::Win32::System::Variant::VariantClear(values.add(i));
+            }
+            CoTaskMemFree(Some(values.cast()));
+            CoTaskMemFree(Some(errs.cast()));
+            (vs, es)
+        }
+    }
+
+    /// QueryAvailableProperties：固定 4 条、固定顺序、固定 vt 与描述串。
+    #[test]
+    fn item_properties_query_available_metadata_exact() {
+        use opc_da_client::bindings::da::{
+            OPC_PROPERTY_ACCESS_RIGHTS, OPC_PROPERTY_DATATYPE, OPC_PROPERTY_QUALITY,
+            OPC_PROPERTY_VALUE,
+        };
+        use windows::Win32::System::Variant::{VT_I2, VT_I4};
+        let server: IOPCItemProperties = ServerObj::new().into();
+        let id = wide("Random.Int4"); // canonical VT_I4
+        let mut count = 0u32;
+        let mut ids: *mut u32 = core::ptr::null_mut();
+        let mut descs: *mut PWSTR = core::ptr::null_mut();
+        let mut vts: *mut u16 = core::ptr::null_mut();
+        // SAFETY: server 同进程；id 为 0 结尾宽串；out 指针有效。
+        unsafe {
+            server
+                .QueryAvailableProperties(
+                    PCWSTR(id.as_ptr()),
+                    &raw mut count,
+                    &raw mut ids,
+                    &raw mut descs,
+                    &raw mut vts,
+                )
+                .expect("QueryAvailableProperties");
+            assert_eq!(count, 4);
+            let got_ids: Vec<u32> = (0..4).map(|i| *ids.add(i)).collect();
+            let got_vts: Vec<u16> = (0..4).map(|i| *vts.add(i)).collect();
+            let got_descs: Vec<String> = (0..4).map(|i| pwstr_to_string(*descs.add(i))).collect();
+            assert_eq!(
+                got_ids,
+                vec![
+                    OPC_PROPERTY_DATATYPE,
+                    OPC_PROPERTY_VALUE,
+                    OPC_PROPERTY_QUALITY,
+                    OPC_PROPERTY_ACCESS_RIGHTS
+                ]
+            );
+            assert_eq!(got_vts, vec![VT_I2.0, VT_I4.0, VT_I2.0, VT_I4.0]);
+            assert_eq!(
+                got_descs,
+                vec!["Data type", "Value", "Quality", "Access Rights"]
+            );
+            for i in 0..4 {
+                CoTaskMemFree(Some((*descs.add(i)).0.cast()));
+            }
+            CoTaskMemFree(Some(ids.cast()));
+            CoTaskMemFree(Some(descs.cast()));
+            CoTaskMemFree(Some(vts.cast()));
+        }
+    }
+
+    /// GetItemProperties：值与逐项错误——DATATYPE=canonical 类型码(VT_I2)、VALUE=当前值
+    /// (canonical 类型)、QUALITY=Good(VT_I2)、ACCESS_RIGHTS=1(只读 Random)/3(可写 Bucket，
+    /// VT_I4)、未知属性 id → VT_EMPTY + E_INVALIDARG。
+    #[test]
+    fn item_properties_get_values_exact() {
+        use opc_da_client::bindings::da::{
+            OPC_PROPERTY_ACCESS_RIGHTS, OPC_PROPERTY_DATATYPE, OPC_PROPERTY_QUALITY,
+            OPC_PROPERTY_VALUE,
+        };
+        use windows::Win32::System::Variant::{VT_EMPTY, VT_I2, VT_I4};
+        let server: IOPCItemProperties = ServerObj::new().into();
+        let pids = [
+            OPC_PROPERTY_DATATYPE,
+            OPC_PROPERTY_VALUE,
+            OPC_PROPERTY_QUALITY,
+            OPC_PROPERTY_ACCESS_RIGHTS,
+            9999,
+        ];
+        // 只读 Random.Int4（canonical VT_I4）：ACCESS_RIGHTS = 1。
+        let (vs, es) = read_props(&server, "Random.Int4", &pids);
+        assert_eq!(es, vec![S_OK, S_OK, S_OK, S_OK, E_INVALIDARG]);
+        // SAFETY: VARIANT 联合体字段读取；各 vt 已由上面的断言确定，按对应类型读是合法的。
+        unsafe {
+            assert_eq!(vs[0].vt(), VT_I2);
+            assert_eq!(
+                (*vs[0].Anonymous.Anonymous).Anonymous.iVal,
+                VT_I4.0.cast_signed(),
+                "DATATYPE 值 = canonical 类型码"
+            );
+            assert_eq!(vs[1].vt(), VT_I4, "VALUE 值类型 = canonical");
+            assert_eq!(vs[2].vt(), VT_I2);
+            assert_eq!(
+                (*vs[2].Anonymous.Anonymous).Anonymous.iVal,
+                crate::data_source::OPC_QUALITY_GOOD.cast_signed(),
+                "QUALITY = Good"
+            );
+            assert_eq!(vs[3].vt(), VT_I4);
+            assert_eq!(
+                (*vs[3].Anonymous.Anonymous).Anonymous.lVal,
+                1,
+                "Random.Int4 只读 → ACCESS_RIGHTS = 1"
+            );
+            assert_eq!(vs[4].vt(), VT_EMPTY, "未知属性 → VT_EMPTY");
+
+            // 可写 Bucket Brigade.Int4：ACCESS_RIGHTS = 3。
+            let (vs2, es2) = read_props(
+                &server,
+                "Bucket Brigade.Int4",
+                &[OPC_PROPERTY_ACCESS_RIGHTS],
+            );
+            assert_eq!(es2, vec![S_OK]);
+            assert_eq!((*vs2[0].Anonymous.Anonymous).Anonymous.lVal, 3, "可写 → 3");
+        }
+    }
+
+    /// 未知 item → 三方法整调用 E_INVALIDARG；dwcount==0 → E_POINTER（不分配）；
+    /// LookupItemIDs：VALUE/QUALITY → item id，其余 → 空串 + E_INVALIDARG。
+    #[test]
+    fn item_properties_errors_and_lookup_item_ids() {
+        use opc_da_client::bindings::da::{
+            OPC_PROPERTY_DATATYPE, OPC_PROPERTY_QUALITY, OPC_PROPERTY_VALUE,
+        };
+        use windows::Win32::Foundation::E_POINTER;
+        let server: IOPCItemProperties = ServerObj::new().into();
+        let unknown = wide("No.Such.Tag");
+        let known = wide("Random.Int4");
+        let pids = [
+            OPC_PROPERTY_VALUE,
+            OPC_PROPERTY_QUALITY,
+            OPC_PROPERTY_DATATYPE,
+            9999,
+        ];
+        let mut count = 0u32;
+        let mut ids: *mut u32 = core::ptr::null_mut();
+        let mut descs: *mut PWSTR = core::ptr::null_mut();
+        let mut vts: *mut u16 = core::ptr::null_mut();
+        let mut values: *mut VARIANT = core::ptr::null_mut();
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        let mut newids: *mut PWSTR = core::ptr::null_mut();
+        // SAFETY: server 同进程；out 指针有效（失败路径不写出）。
+        unsafe {
+            let e = server
+                .QueryAvailableProperties(
+                    PCWSTR(unknown.as_ptr()),
+                    &raw mut count,
+                    &raw mut ids,
+                    &raw mut descs,
+                    &raw mut vts,
+                )
+                .expect_err("未知 item: Query");
+            assert_eq!(e.code(), E_INVALIDARG);
+            let e = server
+                .GetItemProperties(
+                    PCWSTR(unknown.as_ptr()),
+                    1,
+                    pids.as_ptr(),
+                    &raw mut values,
+                    &raw mut errs,
+                )
+                .expect_err("未知 item: Get");
+            assert_eq!(e.code(), E_INVALIDARG);
+            let e = server
+                .LookupItemIDs(
+                    PCWSTR(unknown.as_ptr()),
+                    1,
+                    pids.as_ptr(),
+                    &raw mut newids,
+                    &raw mut errs,
+                )
+                .expect_err("未知 item: Lookup");
+            assert_eq!(e.code(), E_INVALIDARG);
+
+            // dwcount == 0 → E_POINTER（三个方法一致）。
+            let e = server
+                .GetItemProperties(
+                    PCWSTR(known.as_ptr()),
+                    0,
+                    core::ptr::null(),
+                    &raw mut values,
+                    &raw mut errs,
+                )
+                .expect_err("dwcount=0: Get");
+            assert_eq!(e.code(), E_POINTER);
+            let e = server
+                .LookupItemIDs(
+                    PCWSTR(known.as_ptr()),
+                    0,
+                    core::ptr::null(),
+                    &raw mut newids,
+                    &raw mut errs,
+                )
+                .expect_err("dwcount=0: Lookup");
+            assert_eq!(e.code(), E_POINTER);
+
+            // LookupItemIDs 语义。
+            server
+                .LookupItemIDs(
+                    PCWSTR(known.as_ptr()),
+                    4,
+                    pids.as_ptr(),
+                    &raw mut newids,
+                    &raw mut errs,
+                )
+                .expect("LookupItemIDs");
+            let got: Vec<String> = (0..4).map(|i| pwstr_to_string(*newids.add(i))).collect();
+            let got_errs: Vec<HRESULT> = (0..4).map(|i| *errs.add(i)).collect();
+            assert_eq!(got, vec!["Random.Int4", "Random.Int4", "", ""]);
+            assert_eq!(got_errs, vec![S_OK, S_OK, E_INVALIDARG, E_INVALIDARG]);
+            for i in 0..4 {
+                CoTaskMemFree(Some((*newids.add(i)).0.cast()));
+            }
+            CoTaskMemFree(Some(newids.cast()));
+            CoTaskMemFree(Some(errs.cast()));
+        }
     }
 }
