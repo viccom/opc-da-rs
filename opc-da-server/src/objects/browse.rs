@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{E_OUTOFMEMORY, E_POINTER, S_FALSE, S_OK};
 use windows::Win32::System::Com::{CoTaskMemAlloc, IEnumString, IEnumString_Impl};
 use windows::core::{HRESULT, PWSTR, Result, implement};
 
-/// 取锁；mutex poison 时返回 guard（不 panic）。同 group.rs/server.rs 模式。
+/// 取锁；mutex poison 时返回 guard（不 panic）。同 group/server 模块模式。
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }

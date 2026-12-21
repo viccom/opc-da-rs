@@ -516,6 +516,24 @@ impl App {
     }
 
     pub fn poll_read_result(&mut self) {
+        // A read result is only valid while the user is still on a screen that consumes it.
+        // If they pressed Esc back to the tag list (or entered write mode) meanwhile, a late
+        // result must be dropped — otherwise the success branch yanks the UI back to
+        // TagValues and the error branch back to TagList, interrupting their current screen.
+        if self.read_result_rx.is_some()
+            && !matches!(
+                self.current_screen,
+                CurrentScreen::Loading | CurrentScreen::TagValues
+            )
+        {
+            tracing::debug!(
+                screen = ?self.current_screen,
+                "Discarding stale read result: screen no longer consumes it"
+            );
+            self.read_result_rx = None;
+            return;
+        }
+
         if let Some(rx) = &mut self.read_result_rx {
             match rx.try_recv() {
                 Ok(Ok(values)) => {
@@ -1083,6 +1101,72 @@ mod tests {
         assert!(matches!(app.current_screen, CurrentScreen::Home));
         assert!(app.servers.is_empty());
         assert_eq!(app.selected_index, None);
+    }
+
+    /// Regression: an auto-refresh in flight when the user presses Esc must not bounce the
+    /// UI back to TagValues once the late result arrives.
+    ///
+    /// The success branch of `poll_read_result` used to set `current_screen = TagValues`
+    /// unconditionally, while `go_back` left `read_result_rx` armed.
+    #[test]
+    fn test_stale_read_result_does_not_steal_screen_after_go_back() {
+        let mock = MockOpcProvider::new();
+        let mut app = App::new(Arc::new(mock));
+        app.current_screen = CurrentScreen::TagValues;
+        app.tags = vec!["Tag1".into()];
+        app.refresh_server = Some("S1".into());
+        app.refresh_tag_ids = vec!["Tag1".into()];
+        app.last_read_time = Some(std::time::Instant::now());
+
+        // Auto-refresh in flight: rx is armed, the result has not arrived yet.
+        let (tx, rx) = oneshot::channel();
+        app.read_result_rx = Some(rx);
+
+        // User presses Esc before the result lands.
+        app.go_back();
+        assert!(matches!(app.current_screen, CurrentScreen::TagList));
+
+        // The in-flight result arrives now.
+        let _ = tx.send(Ok(vec![]));
+        app.poll_read_result();
+
+        assert!(
+            matches!(app.current_screen, CurrentScreen::TagList),
+            "a stale read result must not bounce the UI back to TagValues (got {:?})",
+            app.current_screen
+        );
+        assert!(
+            app.read_result_rx.is_none(),
+            "stale result must be dropped and its rx cleared"
+        );
+    }
+
+    /// Same for the error branch: it must not drag a user who is already typing back to TagList.
+    #[test]
+    fn test_stale_read_error_does_not_steal_screen() {
+        let mock = MockOpcProvider::new();
+        let mut app = App::new(Arc::new(mock));
+        app.current_screen = CurrentScreen::TagValues;
+        app.tags = vec!["Tag1".into()];
+
+        let (tx, rx) = oneshot::channel();
+        app.read_result_rx = Some(rx);
+        // User has already switched to the write input screen.
+        app.write_tag_id = Some("Tag1".into());
+        app.current_screen = CurrentScreen::WriteInput;
+
+        let _ = tx.send(Err(OpcError::Internal("boom".into())));
+        app.poll_read_result();
+
+        assert!(
+            matches!(app.current_screen, CurrentScreen::WriteInput),
+            "a stale read error must not bounce the UI back to TagList (got {:?})",
+            app.current_screen
+        );
+        assert!(
+            app.read_result_rx.is_none(),
+            "stale result must be dropped and its rx cleared"
+        );
     }
 
     #[tokio::test]

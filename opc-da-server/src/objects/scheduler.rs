@@ -28,6 +28,7 @@
 )]
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,7 +71,7 @@ pub fn init(workers: usize) {
     });
 }
 
-/// 取锁；mutex poison 时返回 guard（不 panic）。同 group.rs/publisher.rs 模式。
+/// 取锁；mutex poison 时返回 guard（不 panic）。同 group/publisher 模块模式。
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -89,6 +90,9 @@ pub(crate) struct PublishJob {
     /// 经 GIT `GetInterfaceFromGlobal` 取 proxy 调 `OnDataChange`——免 STA client sink 跨线程
     /// `RPC_E_WRONG_THREAD`（0x8001010E）。详见 `publisher::typed_sinks`。
     pub(crate) data_sinks: Arc<Mutex<HashMap<u32, u32>>>,
+    /// 上次向 client 推送（含 keep-alive）的时间（epoch ms）。`GroupInner::keep_alive_ms()`
+    /// 非 0 且某周期无变化帧时，超过该间隔补发一次 `dwcount=0` 的 `OnDataChange`。
+    last_keepalive: AtomicU64,
 }
 
 // PublishJob 字段全 Send+Sync（`u32` / `Arc<Mutex<GroupInner>>` / `Arc<dyn DataSource + Send +
@@ -170,8 +174,13 @@ impl Scheduler {
             inner,
             data_source,
             data_sinks,
+            last_keepalive: AtomicU64::new(now_ms()),
         });
-        locked(&self.registry).insert(key, (Arc::clone(&job), rate));
+        // 锁顺序固定 registry → buckets，且两把锁覆盖整个注册过程：若先放 registry 再取
+        // buckets，并发的 unregister/set_rate 会在此间隙看不到新 job 或把它留在旧桶，
+        // 成为 registry 不再认识的幽灵 job（永不注销、持续被 tick 派发）。
+        let mut registry = locked(&self.registry);
+        registry.insert(key, (Arc::clone(&job), rate));
         let mut buckets = locked(&self.buckets);
         let bucket = buckets.entry(rate).or_insert_with(|| Bucket {
             jobs: Vec::new(),
@@ -182,10 +191,10 @@ impl Scheduler {
 
     /// 注销一个组的推送任务（`GroupObj::Drop` 调）。key 不存在则 no-op（幂等）。
     pub(crate) fn unregister(&self, key: u32) {
-        // 先取 removed（registry guard 在此语句末释放），再 if let——避免锁持有延长到 if body
-        //（clippy significant_drop_in_scrutinee）。
-        let removed = locked(&self.registry).remove(&key);
-        if let Some((_, rate)) = removed {
+        // 持 registry 锁期间完成 buckets 清理（锁序 registry → buckets），与 register/set_rate
+        // 互斥，避免清桶与移桶交错留下幽灵 job。
+        let mut registry = locked(&self.registry);
+        if let Some((_, rate)) = registry.remove(&key) {
             let mut buckets = locked(&self.buckets);
             if let Some(bucket) = buckets.get_mut(&rate) {
                 bucket.jobs.retain(|j| j.key != key);
@@ -193,11 +202,54 @@ impl Scheduler {
         }
     }
 
+    /// group 的 `update_rate` 变更后（`IOPCGroupStateMgt::SetState`）把 job 移到新桶。
+    ///
+    /// 只改 `GroupInner::update_rate` 不会移动时间轮——旧实现因此"运行期改周期无效"。
+    /// key 不存在（已注销）或周期未变时 no-op。
+    pub(crate) fn set_rate(&self, key: u32, rate_ms: u32) {
+        let new_rate = Duration::from_millis(u64::from(rate_ms.max(1)));
+        // 与 register/unregister 同锁序（registry → buckets），且 registry 锁覆盖移桶全过程：
+        // 若中途释放 registry，并发 set_rate/unregister 会按旧 rate 找不到 job，移桶操作随后
+        // 又把 job 推进旧桶，留下幽灵副本。
+        let mut registry = locked(&self.registry);
+        let Some((job, prev_rate)) = registry.get_mut(&key) else {
+            return;
+        };
+        if *prev_rate == new_rate {
+            return;
+        }
+        let job = Arc::clone(job);
+        let prev = *prev_rate;
+        *prev_rate = new_rate;
+        let mut buckets = locked(&self.buckets);
+        if let Some(bucket) = buckets.get_mut(&prev) {
+            bucket.jobs.retain(|j| j.key != key);
+        }
+        let bucket = buckets.entry(new_rate).or_insert_with(|| Bucket {
+            jobs: Vec::new(),
+            next_tick: Instant::now() + new_rate,
+        });
+        bucket.jobs.push(job);
+    }
+
     /// 注册表当前 job 数（测试/观测用）。
     #[cfg(test)]
     pub(crate) fn registered_count(&self) -> usize {
         locked(&self.registry).len()
     }
+
+    /// 某 key 当前注册的推送周期（测试用；`None` = 未注册）。
+    #[cfg(test)]
+    pub(crate) fn registered_rate(&self, key: u32) -> Option<Duration> {
+        locked(&self.registry).get(&key).map(|(_, rate)| *rate)
+    }
+}
+
+/// 当前时间（epoch ms）。keep-alive 判期用。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
 }
 
 /// tick 主循环（独立线程）：1 ms 周期派发到期桶的 job 到队列。
@@ -280,22 +332,52 @@ fn push_one(job: &PublishJob) {
         buf.v.clear();
         buf.q.clear();
         buf.ts.clear();
-        // 注：read 在持 job.inner 锁内执行（与 group.rs::Read 的「锁外 read」模式不同）。当前
+        // 注：read 在持 job.inner 锁内执行（与 group 模块::Read 的「锁外 read」模式不同）。当前
         // GeneratedDataSource::read 是纯计算无 IO，可接受；若未来接入协议网关 DataSource（Modbus/
         // S7/UA，含网络 IO），需改为锁内取 (item_id, deadband, last_pushed) 快照、锁外 read +
         // should_push、再锁内更新 last_pushed，避免长持锁阻塞同 group 的 sync Read / Refresh2。
-        let h_group = {
+        let (h_group, keep_alive_ms) = {
             let mut g = locked(&job.inner);
+            // OPC DA 规范：非活动组 / 回调被 SetEnable(FALSE) 关闭时不产生 data-change 回调
+            //（`AddGroup(bActive=false)` / `SetState(active=false)` 后必须停推，旧实现漏了这道门）。
+            if !g.is_active() || !g.is_enabled() {
+                tracing::debug!(
+                    method = "push_one",
+                    group_key = job.key,
+                    active = g.is_active(),
+                    enabled = g.is_enabled()
+                );
+                return;
+            }
             let deadband = g.percent_deadband;
             let h_group = g.h_client_group;
+            let keep_alive_ms = g.keep_alive_ms();
             for entry in g.items.values_mut() {
                 if !entry.active {
                     continue;
                 }
+                // per-item 采样率（IOPCItemSamplingMgt）：未到期的 tick 跳过该 item。
+                if let Some(rate_ms) = entry.sampling_rate_ms {
+                    let due = entry.last_eval.is_none_or(|t| {
+                        t.elapsed() >= Duration::from_millis(u64::from(rate_ms.max(1)))
+                    });
+                    if !due {
+                        continue;
+                    }
+                    entry.last_eval = Some(Instant::now());
+                }
                 let (val, qual, t) = job.data_source.read(&entry.item_id);
                 let nv = crate::data_source::normalize_variant(&val);
                 let range = job.data_source.item_range(&entry.item_id);
-                if crate::data_source::should_push(entry.last_pushed, nv, qual, deadband, range) {
+                // per-item deadband（IOPCItemDeadbandMgt）优先于 group 的百分比。
+                let item_deadband = entry.deadband.unwrap_or(deadband);
+                if crate::data_source::should_push(
+                    entry.last_pushed,
+                    nv,
+                    qual,
+                    item_deadband,
+                    range,
+                ) {
                     entry.last_pushed = Some(crate::data_source::PushState {
                         value: nv.unwrap_or(0.0),
                         quality: qual,
@@ -306,10 +388,27 @@ fn push_one(job: &PublishJob) {
                     buf.ts.push(t);
                 }
             }
-            h_group
+            (h_group, keep_alive_ms)
         };
         if !buf.hc.is_empty() {
             publisher::push_data_change(&sinks, h_group, &buf.hc, &buf.v, &buf.q, &buf.ts, 0);
+            job.last_keepalive.store(now_ms(), Ordering::Relaxed);
+        } else if keep_alive_ms > 0 {
+            // 本周期无变化帧：`SetKeepAlive` 已设间隔且已超时 → 补发 `dwcount=0` 的
+            // OnDataChange。client 的 sink 对 dwcount=0 也会 stamp 存活时间戳，据此判定链路存活。
+            let now = now_ms();
+            if now.saturating_sub(job.last_keepalive.load(Ordering::Relaxed))
+                >= u64::from(keep_alive_ms)
+            {
+                job.last_keepalive.store(now, Ordering::Relaxed);
+                publisher::push_data_change(&sinks, h_group, &[], &[], &[], &[], 0);
+                tracing::debug!(
+                    method = "push_one",
+                    group_key = job.key,
+                    keep_alive_ms,
+                    "keep-alive sent"
+                );
+            }
         }
         // 诊断：每 tick 每 job 一条——group_key 标识哪个 group、sinks=订阅者数、changed=过滤后
         // 实际推送的 item 数。group_key 跨 client 重复时（设计缺陷）此处会暴露。

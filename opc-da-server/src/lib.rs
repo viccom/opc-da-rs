@@ -45,3 +45,7 @@ pub mod data_source;
 pub mod objects;
 #[cfg(target_os = "windows")]
 pub mod registry;
+#[cfg(target_os = "windows")]
+pub mod runtime;
+#[cfg(target_os = "windows")]
+pub mod shutdown;

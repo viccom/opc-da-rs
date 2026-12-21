@@ -3,7 +3,7 @@
 //! 旧 per-group `thread::spawn`（`spawn`/`publisher_loop`）已废，统一调度见 `scheduler.rs`。
 //! 本模块保留推送的纯数据函数：[`enumerate_sinks`]（取 `data_cp` 的 `IOPCDataCallback`
 //! sink 快照）+ [`push_data_change`]（打包 5 数组 + 遍历 sink 调 `OnDataChange`）。
-//! 由 `scheduler.rs` 的 worker 线程与 `group.rs` 的 `Refresh2` 复用。
+//! 由 `scheduler.rs` 的 worker 线程与 `group` 模块的 `Refresh2` 复用。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::Win32::Foundation::{FILETIME, S_OK};
 use windows::Win32::System::Com::{CONNECTDATA, IConnectionPoint};
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{HRESULT, Interface};
+use windows::core::{HRESULT, Interface, PCWSTR};
 
+use opc_da_client::bindings::comn::IOPCShutdown;
 use opc_da_client::bindings::da::IOPCDataCallback;
 
 use crate::objects::connection_point::global_git;
@@ -136,6 +137,81 @@ pub fn push_read_complete(
         if let Err(e) = &hr {
             tracing::warn!(
                 method = "OnReadComplete",
+                h_group,
+                trans_id,
+                hr = ?e.code(),
+                "回调失败"
+            );
+        }
+    }
+}
+
+/// 从 shutdown 连接点的订阅表取 `IOPCShutdown` proxy 快照（GIT 方案同 [`typed_sinks`]）。
+///
+/// server 关停时由 [`push_shutdown`] 逐个调 `ShutdownRequest`。GIT 不可用返空（降级——
+/// 不发通知，避免崩溃）。
+pub fn shutdown_sinks(sinks: &Arc<Mutex<HashMap<u32, u32>>>) -> Vec<IOPCShutdown> {
+    let Some(git) = global_git() else {
+        return Vec::new();
+    };
+    let cookies: Vec<u32> = locked(sinks).values().copied().collect();
+    cookies
+        .iter()
+        .filter_map(|git_cookie| {
+            let mut raw: *mut core::ffi::c_void = core::ptr::null_mut();
+            // SAFETY: git 有效（进程级 GIT）；git_cookie 由 Advise 经同一 GIT 注册；riid 匹配。
+            unsafe { git.GetInterfaceFromGlobal(*git_cookie, &IOPCShutdown::IID, &raw mut raw) }
+                .ok()
+                // SAFETY: GetInterfaceFromGlobal 成功返回 AddRef 过的 proxy；本线程可调。
+                .map(|()| unsafe { IOPCShutdown::from_raw(raw) })
+        })
+        .collect()
+}
+
+/// 遍历 `IOPCShutdown` sink 调 `ShutdownRequest(reason)`（server 关停时；`reason` 为
+/// 显示给用户的关停原因）。
+pub fn push_shutdown(sinks: &[IOPCShutdown], reason: &str) {
+    let reason_wide: Vec<u16> = reason.encode_utf16().chain(std::iter::once(0)).collect();
+    for sink in sinks {
+        // SAFETY: sink 是 GIT 取的 proxy（当前线程可调）；reason_wide 在调用期间存活。
+        let hr = unsafe { sink.ShutdownRequest(PCWSTR(reason_wide.as_ptr())) };
+        if let Err(e) = &hr {
+            tracing::warn!(
+                method = "ShutdownRequest",
+                hr = ?e.code(),
+                "回调失败"
+            );
+        }
+    }
+}
+
+/// 遍历 sink 调 `IOPCDataCallback::OnWriteComplete`（`IOPCAsyncIO2::Write` 完成时）。
+///
+/// `hr_master_err` 恒 `S_OK`——逐项结果在 `errors` 里。`hclients` / `errors` 必须等长。
+pub fn push_write_complete(
+    sinks: &[IOPCDataCallback],
+    h_group: u32,
+    trans_id: u32,
+    hclients: &[u32],
+    errors: &[HRESULT],
+) {
+    debug_assert_eq!(errors.len(), hclients.len(), "errors 长度须 == hclients");
+    let count = u32::try_from(hclients.len()).unwrap_or(u32::MAX);
+    for sink in sinks {
+        // SAFETY: sink 是 GIT 取的 proxy（当前线程可调）；数组指针在本函数栈存活期间有效。
+        let hr = unsafe {
+            sink.OnWriteComplete(
+                trans_id,
+                h_group,
+                S_OK, // hrMasterErr
+                count,
+                hclients.as_ptr(),
+                errors.as_ptr(),
+            )
+        };
+        if let Err(e) = &hr {
+            tracing::warn!(
+                method = "OnWriteComplete",
                 h_group,
                 trans_id,
                 hr = ?e.code(),
