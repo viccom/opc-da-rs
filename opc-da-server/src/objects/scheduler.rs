@@ -71,7 +71,7 @@ pub fn init(workers: usize) {
     });
 }
 
-/// 取锁；mutex poison 时返回 guard（不 panic）。同 group.rs/publisher.rs 模式。
+/// 取锁；mutex poison 时返回 guard（不 panic）。同 group/publisher 模块模式。
 fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -329,7 +329,7 @@ fn push_one(job: &PublishJob) {
         buf.v.clear();
         buf.q.clear();
         buf.ts.clear();
-        // 注：read 在持 job.inner 锁内执行（与 group.rs::Read 的「锁外 read」模式不同）。当前
+        // 注：read 在持 job.inner 锁内执行（与 group 模块::Read 的「锁外 read」模式不同）。当前
         // GeneratedDataSource::read 是纯计算无 IO，可接受；若未来接入协议网关 DataSource（Modbus/
         // S7/UA，含网络 IO），需改为锁内取 (item_id, deadband, last_pushed) 快照、锁外 read +
         // should_push、再锁内更新 last_pushed，避免长持锁阻塞同 group 的 sync Read / Refresh2。

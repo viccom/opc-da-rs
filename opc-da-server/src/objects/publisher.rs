@@ -3,7 +3,7 @@
 //! 旧 per-group `thread::spawn`（`spawn`/`publisher_loop`）已废，统一调度见 `scheduler.rs`。
 //! 本模块保留推送的纯数据函数：[`enumerate_sinks`]（取 `data_cp` 的 `IOPCDataCallback`
 //! sink 快照）+ [`push_data_change`]（打包 5 数组 + 遍历 sink 调 `OnDataChange`）。
-//! 由 `scheduler.rs` 的 worker 线程与 `group.rs` 的 `Refresh2` 复用。
+//! 由 `scheduler.rs` 的 worker 线程与 `group` 模块的 `Refresh2` 复用。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
