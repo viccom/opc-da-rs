@@ -29,7 +29,7 @@ use windows::Win32::System::Com::{
     CoTaskMemAlloc, CoTaskMemFree, IConnectionPoint, IConnectionPointContainer,
     IConnectionPointContainer_Impl, IEnumConnectionPoints, IEnumString,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VariantClear};
 use windows::core::{
     BOOL, Error, GUID, HRESULT, IUnknown, Interface, OutRef, PCWSTR, PWSTR, Result, implement,
 };
@@ -1381,7 +1381,7 @@ fn alloc_property_block(
         let item_wide = alloc_wide_str(item_id);
         let desc_wide = alloc_wide_str(p.description);
         if item_wide.is_null() || desc_wide.is_null() {
-            // 回滚：本轮已分配的串 + 之前完整元素 + 数组。
+            // 回滚：本轮已分配的串 + 之前完整元素（含 BSTR VARIANT）+ 数组。
             // SAFETY: built 个元素已完整写入；未写入的槽不读。
             unsafe {
                 if !item_wide.is_null() {
@@ -1391,7 +1391,8 @@ fn alloc_property_block(
                     CoTaskMemFree(Some(desc_wide.0.cast()));
                 }
                 for k in 0..built {
-                    let e = &*arr.add(k);
+                    let e = &mut *arr.add(k);
+                    let _ = VariantClear(&raw mut e.vValue);
                     CoTaskMemFree(Some(e.szItemID.0.cast()));
                     CoTaskMemFree(Some(e.szDescription.0.cast()));
                 }
@@ -1439,7 +1440,10 @@ unsafe fn free_property_block(block: &tagOPCITEMPROPERTIES) {
     // SAFETY: 调用方保证 block 来自 alloc_property_block，数组含 dwNumProperties 个有效元素。
     unsafe {
         for k in 0..block.dwNumProperties as usize {
-            let e = &*block.pItemProperties.add(k);
+            let e = &mut *block.pItemProperties.add(k);
+            // DESCRIPTION / EU_UNITS 等属性是 VT_BSTR：数组整体 CoTaskMemFree 不会跑 Drop，
+            // 必须先 VariantClear 释放 BSTR（VALUE 的 BSTR 也是深拷贝）。
+            let _ = VariantClear(&raw mut e.vValue);
             CoTaskMemFree(Some(e.szItemID.0.cast()));
             CoTaskMemFree(Some(e.szDescription.0.cast()));
         }
