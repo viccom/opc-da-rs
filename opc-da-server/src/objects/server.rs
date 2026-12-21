@@ -847,14 +847,15 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
             }
             return Err(E_OUTOFMEMORY.into());
         }
-        let (read_v, read_q, _) = self.data_source.read(&item_id);
+        let (read_v, read_q, read_ts) = self.data_source.read(&item_id);
         let range = self.data_source.item_range(&item_id);
         for i in 0..n {
             // SAFETY: pdwpropertyids 含 dwcount 个 u32；i < n。
             let pid = unsafe { *pdwpropertyids.add(i) };
             // 取值与 IOPCBrowse 属性块同源（item_properties）；未知 id → VT_EMPTY + OPC_E_INVALID_PID。
-            let (v, hr) =
-                crate::objects::item_properties::property_value(pid, meta, &read_v, read_q, range);
+            let (v, hr) = crate::objects::item_properties::property_value(
+                pid, meta, &read_v, read_q, read_ts, range,
+            );
             // SAFETY: values_ptr / errors_ptr 各 n 槽（CoTaskMemAlloc 未初始化裸内存）；i < n。
             // VARIANT 有 Drop（VariantClear）——必须 ptr::write（纯 memcpy，不 drop 目的地）；
             // 用 `*p = v` 会先对目的地跑 Drop → VariantClear(未初始化垃圾 vt) → 若垃圾 vt 是
@@ -1914,10 +1915,10 @@ mod tests {
         assert!(collect_browse(&b, OPC_BRANCH).is_empty(), "flat 无 branch");
     }
 
-    /// `IOPCItemProperties::QueryAvailableProperties`：已知 item 返回 4 property
-    ///（DATATYPE/VALUE/QUALITY/ACCESS_RIGHTS）。
+    /// `IOPCItemProperties::QueryAvailableProperties`：已知 item 返回 5 property
+    ///（DATATYPE/VALUE/QUALITY/ACCESS_RIGHTS/TIMESTAMP）。
     #[test]
-    fn item_properties_query_returns_4_for_known_item() {
+    fn item_properties_query_returns_5_for_known_item() {
         let server: IOPCItemProperties = ServerObj::new().into();
         let id = wide("Random.Int4");
         let mut count = 0u32;
@@ -1937,11 +1938,11 @@ mod tests {
                 .expect("QueryAvailableProperties");
         }
         assert_eq!(
-            count, 4,
-            "Random.Int4 应有 4 property（DATATYPE/VALUE/QUALITY/ACCESS_RIGHTS）"
+            count, 5,
+            "Random.Int4 应有 5 property（DATATYPE/VALUE/QUALITY/ACCESS_RIGHTS/TIMESTAMP）"
         );
         // 释放 descs（每个 wide）+ 3 个数组（CoTaskMemFree）。
-        // SAFETY: count=4；descs 含 4 个 CoTaskMemAlloc 的 PWSTR。
+        // SAFETY: count=5；descs 含 5 个 CoTaskMemAlloc 的 PWSTR。
         unsafe {
             for i in 0..count as usize {
                 CoTaskMemFree(Some(descs.add(i).read().as_ptr() as *const _));
@@ -2714,7 +2715,7 @@ mod tests {
             assert!(!e0.szName.is_null() && !e0.szItemID.is_null());
             assert_eq!(e0.dwFlagValue, 0, "flat 叶子无子节点标志");
             assert_eq!(e0.ItemProperties.hrErrorID, S_OK);
-            assert_eq!(e0.ItemProperties.dwNumProperties, 4, "应带 4 个属性");
+            assert_eq!(e0.ItemProperties.dwNumProperties, 5, "应带 5 个属性");
             free_browse_page(elems, count);
         }
 
@@ -2767,7 +2768,7 @@ mod tests {
                 .expect("GetProperties");
             let k = &*blocks;
             assert_eq!(k.hrErrorID, S_OK);
-            assert_eq!(k.dwNumProperties, 4, "已知 item 4 个属性");
+            assert_eq!(k.dwNumProperties, 5, "已知 item 5 个属性");
             let u = &*blocks.add(1);
             assert_eq!(
                 u.hrErrorID, OPC_E_UNKNOWNITEMID,
@@ -3079,14 +3080,14 @@ mod tests {
         }
     }
 
-    /// QueryAvailableProperties：固定 4 条、固定顺序、固定 vt 与描述串。
+    /// QueryAvailableProperties：固定 5 条（内置 4 + timestamp）、固定顺序、固定 vt 与描述串。
     #[test]
     fn item_properties_query_available_metadata_exact() {
         use opc_da_client::bindings::da::{
             OPC_PROPERTY_ACCESS_RIGHTS, OPC_PROPERTY_DATATYPE, OPC_PROPERTY_QUALITY,
-            OPC_PROPERTY_VALUE,
+            OPC_PROPERTY_TIMESTAMP, OPC_PROPERTY_VALUE,
         };
-        use windows::Win32::System::Variant::{VT_I2, VT_I4};
+        use windows::Win32::System::Variant::{VT_DATE, VT_I2, VT_I4};
         let server: IOPCItemProperties = ServerObj::new().into();
         let id = wide("Random.Int4"); // canonical VT_I4
         let mut count = 0u32;
@@ -3104,25 +3105,32 @@ mod tests {
                     &raw mut vts,
                 )
                 .expect("QueryAvailableProperties");
-            assert_eq!(count, 4);
-            let got_ids: Vec<u32> = (0..4).map(|i| *ids.add(i)).collect();
-            let got_vts: Vec<u16> = (0..4).map(|i| *vts.add(i)).collect();
-            let got_descs: Vec<String> = (0..4).map(|i| pwstr_to_string(*descs.add(i))).collect();
+            assert_eq!(count, 5);
+            let got_ids: Vec<u32> = (0..5).map(|i| *ids.add(i)).collect();
+            let got_vts: Vec<u16> = (0..5).map(|i| *vts.add(i)).collect();
+            let got_descs: Vec<String> = (0..5).map(|i| pwstr_to_string(*descs.add(i))).collect();
             assert_eq!(
                 got_ids,
                 vec![
                     OPC_PROPERTY_DATATYPE,
                     OPC_PROPERTY_VALUE,
                     OPC_PROPERTY_QUALITY,
-                    OPC_PROPERTY_ACCESS_RIGHTS
+                    OPC_PROPERTY_ACCESS_RIGHTS,
+                    OPC_PROPERTY_TIMESTAMP
                 ]
             );
-            assert_eq!(got_vts, vec![VT_I2.0, VT_I4.0, VT_I2.0, VT_I4.0]);
+            assert_eq!(got_vts, vec![VT_I2.0, VT_I4.0, VT_I2.0, VT_I4.0, VT_DATE.0]);
             assert_eq!(
                 got_descs,
-                vec!["Data type", "Value", "Quality", "Access Rights"]
+                vec![
+                    "Data type",
+                    "Value",
+                    "Quality",
+                    "Access Rights",
+                    "Timestamp"
+                ]
             );
-            for i in 0..4 {
+            for i in 0..5 {
                 CoTaskMemFree(Some((*descs.add(i)).0.cast()));
             }
             CoTaskMemFree(Some(ids.cast()));

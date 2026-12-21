@@ -46,9 +46,9 @@ implemented, including all sub-methods.
   informational code `OPC_S_INUSE`; `bForce=TRUE` removes it. `RemovePublicGroup` follows the
   same in-use check.
 - **Item properties**: the four required properties (DATATYPE / VALUE / QUALITY /
-  ACCESS_RIGHTS) plus `EU_TYPE` / `LOW_EU` / `HIGH_EU` when the data source declares an
-  `item_range`. Other optional standard properties (EU units, description, timestamp, scan
-  rate, …) are not implemented.
+  ACCESS_RIGHTS) plus `TIMESTAMP` for every item; `SCAN_RATE` / `DESCRIPTION` / `EU_UNITS`
+  when the data source supplies them, and `EU_TYPE` / `LOW_EU` / `HIGH_EU` when it declares an
+  `item_range`.
 - **Device vs cache**: `dwSource`/`dwMaxAge` are currently ignored; reads always come from the
   live data source (there is no server-side cache). This is a read-time data-source design
   limitation, not a cache implementation.

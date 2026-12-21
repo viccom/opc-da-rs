@@ -131,6 +131,12 @@ pub struct ItemMeta {
     pub data_type: VARENUM,
     /// 是否可写（只读 tag 的 `Write` 返回 `E_ACCESSDENIED`）。
     pub writable: bool,
+    /// 可选的人类可读描述（`OPC_PROPERTY_DESCRIPTION`；`None` = 不暴露该属性）。
+    pub description: Option<&'static str>,
+    /// 可选的工程单位（`OPC_PROPERTY_EU_UNITS`；`None` = 不暴露）。
+    pub eu_units: Option<&'static str>,
+    /// 可选的建议扫描周期（ms，`OPC_PROPERTY_SCAN_RATE`；`None` = 不暴露）。
+    pub scan_rate_ms: Option<u32>,
 }
 
 /// 上次推送的 item 状态快照（deadband 变化检测用，P1）。
@@ -276,6 +282,9 @@ impl DataSource for SimDataSource {
         tag_meta(item_id).map(|(data_type, writable)| ItemMeta {
             data_type,
             writable,
+            description: None,
+            eu_units: None,
+            scan_rate_ms: None,
         })
     }
 }
@@ -359,6 +368,9 @@ impl DataSource for GeneratedDataSource {
             Some(ItemMeta {
                 data_type: VT_I4,
                 writable: false,
+                description: None,
+                eu_units: None,
+                scan_rate_ms: None,
             })
         } else {
             None

@@ -9,6 +9,7 @@
 //! 已返回条数"即可继续——不需要服务端会话表，也就没有租约/泄漏问题。分隔符用不可见的
 //! U+001F，不会与 item id 冲突。
 
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::HRESULT;
 
@@ -159,11 +160,11 @@ pub fn property_values(
         prop_ids.to_vec()
     };
     // 只在需要取值时读一次数据源。
-    let (read_v, read_q) = if with_values {
-        let (v, q, _) = ds.read(item_id);
-        (v, q)
+    let (read_v, read_q, read_ts) = if with_values {
+        let (v, q, ts) = ds.read(item_id);
+        (v, q, ts)
     } else {
-        (VARIANT::default(), 0u16)
+        (VARIANT::default(), 0u16, FILETIME::default())
     };
     ids.iter()
         .map(|&id| {
@@ -172,10 +173,10 @@ pub fn property_values(
                 None => (0, ""),
             };
             let (value, hr) = if with_values {
-                property_value(id, meta, &read_v, read_q, range)
+                property_value(id, meta, &read_v, read_q, read_ts, range)
             } else {
                 // 不带值：hr 仍按 id 判定（未知 id → OPC_E_INVALID_PID），value 保持 VT_EMPTY。
-                let (_, hr) = property_value(id, meta, &VARIANT::default(), 0, range);
+                let (_, hr) = property_value(id, meta, &VARIANT::default(), 0, read_ts, range);
                 (VARIANT::default(), hr)
             };
             PropValue {
@@ -194,7 +195,9 @@ mod tests {
     use super::*;
     use crate::data_source::SimDataSource;
     use crate::objects::opc_error::OPC_E_INVALID_PID;
-    use opc_da_client::bindings::da::{OPC_PROPERTY_DATATYPE, OPC_PROPERTY_VALUE};
+    use opc_da_client::bindings::da::{
+        OPC_PROPERTY_DATATYPE, OPC_PROPERTY_TIMESTAMP, OPC_PROPERTY_VALUE,
+    };
     use windows::Win32::System::Variant::{VT_I2, VT_I4};
 
     fn flat() -> SimDataSource {
@@ -232,20 +235,22 @@ mod tests {
         assert!(parse_continuation("id\u{1f}not-a-number").is_none());
     }
 
-    /// 内置 4 属性：DATATYPE(VT_I2) / VALUE(canonical) / QUALITY(VT_I2) / ACCESS_RIGHTS(VT_I4)。
+    /// 内置 4 属性 + timestamp：DATATYPE(VT_I2) / VALUE(canonical) / QUALITY(VT_I2) /
+    /// ACCESS_RIGHTS(VT_I4) / TIMESTAMP(VT_DATE)。
     #[test]
-    fn property_values_returns_builtin_four() {
+    fn property_values_returns_builtin_plus_timestamp() {
         let ds = flat();
         let props = property_values(&ds, "Random.Int4", &[], true);
-        assert_eq!(props.len(), 4);
+        assert_eq!(props.len(), 5);
         assert_eq!(props[0].id, OPC_PROPERTY_DATATYPE);
         assert_eq!(props[0].vt, VT_I2.0);
         assert_eq!(props[1].id, OPC_PROPERTY_VALUE);
         assert_eq!(props[2].vt, VT_I2.0);
         assert_eq!(props[3].vt, VT_I4.0);
+        assert_eq!(props[4].id, OPC_PROPERTY_TIMESTAMP);
         assert!(props.iter().all(|p| p.hr.is_ok()), "已知 item 应全部 S_OK");
-        // 不带值：仍返回 4 条元数据。
-        assert_eq!(property_values(&ds, "Random.Int4", &[], false).len(), 4);
+        // 不带值：仍返回 5 条元数据。
+        assert_eq!(property_values(&ds, "Random.Int4", &[], false).len(), 5);
         // 未知 item → 空列表（调用方据此给 OPC_E_UNKNOWNITEMID）。
         assert!(property_values(&ds, "No.Such.Tag", &[], true).is_empty());
         // 未知属性 id → 该条 hr = OPC_E_INVALID_PID。

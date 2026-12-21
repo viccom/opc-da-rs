@@ -128,8 +128,9 @@ target\release\logs\opc-da-server-sim.log.YYYY-MM-DD
 - **VQT 写**：可写 tag 支持 `IOPCSyncIO2::WriteVQT` / `IOPCAsyncIO3::WriteVQT` 的 quality 与
   timestamp 覆盖（后续 `read` 原样回读）；普通 `Write` 会清除覆盖，回落 `GOOD` + 当前时间。
 - **EU range**：仅作为 `item_range` 元数据（供订阅 deadband 计算），写值按原样存储，不截断/拒绝。
-  带 range 的 tag 还会在 `IOPCItemProperties` / `IOPCBrowse` 属性块中暴露 `EU_TYPE` /
-  `LOW_EU` / `HIGH_EU`（共 7 个属性；无 range 的 tag 仍为 4 个内置属性）。
+  带 range 的 tag 还会在 `IOPCItemProperties` / `IOPCBrowse` 属性块中额外暴露
+  `TIMESTAMP`、`SCAN_RATE`、`DESCRIPTION`、`EU_TYPE` / `LOW_EU` / `HIGH_EU`（共 10 个属性；
+  无 range 的 tag 为 7 个：4 内置 + timestamp + scan rate + description）。
 - **请求类型**：仅接受 canonical 类型（或 0）；请求转换类型/非空 access path/blob 会逐项拒绝
   （`OPC_E_BADTYPE` / `OPC_E_UNKNOWNPATH` / `E_INVALIDARG`）。
 

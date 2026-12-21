@@ -245,6 +245,9 @@ impl DataSource for SimDataSource {
         Some(ItemMeta {
             data_type: t.dtype,
             writable: t.writable,
+            description: Some("Simulated tag"),
+            eu_units: None,
+            scan_rate_ms: Some(1000),
         })
     }
 
