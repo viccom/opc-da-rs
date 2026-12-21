@@ -266,8 +266,11 @@ mod tests {
     #[test]
     fn browse_elements_flat_nonempty_item_id_is_empty() {
         let ds = flat();
-        assert!(browse_elements(&ds, "Random.Int4", FILTER_ALL, "").is_empty());
-        assert!(browse_elements(&ds, "Random.Int4", FILTER_ITEMS, "").is_empty());
+        assert_eq!(browse_elements(&ds, "Random.Int4", FILTER_ALL, "").len(), 0);
+        assert_eq!(
+            browse_elements(&ds, "Random.Int4", FILTER_ITEMS, "").len(),
+            0
+        );
         assert_eq!(browse_elements(&ds, "", FILTER_ITEMS, "").len(), 4);
     }
 }

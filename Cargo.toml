@@ -30,7 +30,6 @@ tokio = { version = "1.43.0", features = ["rt", "rt-multi-thread", "sync", "macr
 # 救不回来。opc-cli 日志约定 / sim SCM 诊断日志都依赖 DEBUG 级事件，显式开启。
 tracing = { version = "0.1.41", features = ["max_level_debug"] }
 chrono = { version = "0.4.43", default-features = false, features = ["std", "clock", "serde"] }
-futures = "0.3"
 windows = { version = "0.61.3", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

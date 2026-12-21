@@ -1,3 +1,5 @@
+#![allow(clippy::redundant_field_names)] // thiserror 2.0's generated From uses `source: source`; clippy 1.100 reports it at the field span (macro false positive)
+
 use thiserror::Error;
 use windows::core::HRESULT;
 

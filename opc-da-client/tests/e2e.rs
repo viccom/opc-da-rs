@@ -78,7 +78,7 @@ async fn e2e_browse_tags() {
         tags.len(),
         progress.load(Ordering::Relaxed)
     );
-    assert!(!tags.is_empty());
+    assert_ne!(tags.len(), 0);
     assert!(progress.load(Ordering::Relaxed) > 0);
 }
 
@@ -94,7 +94,7 @@ async fn e2e_browse_filtered() {
         .await
         .expect("browse_tags (filtered)");
     eprintln!("[browse_filtered] {} tags", tags.len());
-    assert!(!tags.is_empty());
+    assert_ne!(tags.len(), 0);
 }
 
 #[tokio::test]
@@ -157,8 +157,8 @@ async fn e2e_read_tag_values() {
     eprintln!("[read_tag_values] {:?}", values);
     assert_eq!(values.len(), tags.len());
     for v in &values {
-        assert!(!v.tag_id.is_empty());
-        assert!(!v.quality.is_empty());
+        assert_ne!(v.tag_id.len(), 0);
+        assert_ne!(v.quality.len(), 0);
     }
 }
 
