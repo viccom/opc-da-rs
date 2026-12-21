@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicUsize;
 ///
 /// Uses native `windows-rs` COM interop via the internal `opc_da` module.
 pub struct OpcDaClient<C: ServerConnector + 'static = ComConnector> {
-    pub worker: ComWorker<C>,
+    worker: ComWorker<C>,
 }
 
 /// Returns the default `OpcDaClient` using native COM settings.

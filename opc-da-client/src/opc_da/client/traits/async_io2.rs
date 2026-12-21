@@ -65,6 +65,12 @@ pub trait AsyncIo2Trait {
         values: &[windows::Win32::System::Variant::VARIANT],
         transaction_id: u32,
     ) -> OpcResult<(u32, RemoteArray<windows::core::HRESULT>)> {
+        if server_handles.len() != values.len() {
+            return Err(OpcError::InvalidState(
+                "server_handles and values must have the same length".to_string(),
+            ));
+        }
+
         let len = server_handles
             .len()
             .try_into()
@@ -140,5 +146,30 @@ pub trait AsyncIo2Trait {
                 .map(|v| v.as_bool())
                 .map_err(OpcError::from)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `interface()` must never be reached when the array lengths mismatch.
+    struct Noop;
+
+    impl AsyncIo2Trait for Noop {
+        fn interface(&self) -> OpcResult<&crate::bindings::da::IOPCAsyncIO2> {
+            panic!("length validation must reject before touching COM");
+        }
+    }
+
+    #[test]
+    fn write_rejects_mismatched_lengths() {
+        let err = Noop
+            .write(&[ItemHandle(1)], &[], 1)
+            .expect_err("mismatched arrays must be rejected");
+        assert!(
+            matches!(err, OpcError::InvalidState(_)),
+            "unexpected error: {err:?}"
+        );
     }
 }

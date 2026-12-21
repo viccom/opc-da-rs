@@ -7,7 +7,7 @@ use crate::helpers::{
     filetime_to_string, format_hresult, opc_value_to_variant, quality_to_string, variant_to_string,
     variant_type_name,
 };
-use crate::opc_da::com_utils::clear_item_states;
+use crate::opc_da::com_utils::{clear_item_results, clear_item_states};
 use crate::opc_da::errors::{OpcError, OpcResult};
 use crate::opc_da::typedefs::ServerStatus;
 use crate::opc_da::typedefs::{GroupHandle, ItemHandle};
@@ -19,16 +19,40 @@ use crate::subscription::{DataCallbackSink, ShutdownSink};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use windows::Win32::System::Variant::VariantClear;
 use windows::core::Interface as _;
 
+/// Upper bound for `ComWorker::drop` waiting on the worker thread. Normal teardown
+/// (including a slow in-flight RPC) finishes far below this; if a COM call is
+/// truly stuck, detach the thread instead of hanging the caller forever.
+const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Monotonic counter for OPC group names. OPC servers reject a second group
 /// with the same name (`OPC_E_DUPLICATENAME` / `0xC004000C`), so each
 /// subscription group gets a unique name (multiple concurrent subscriptions).
 static GROUP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Client-side unique subscription cookie.
+///
+/// `IConnectionPoint::Advise` cookies are unique **per connection point**; each
+/// OPC group has its own connection point, so two subscriptions can both get
+/// `1`. The worker map and the client-visible handle must therefore use a
+/// client-generated id, while the COM cookie is stored separately in
+/// `SubscriptionEntry::com_cookie` (and `ShutdownEntry::com_cookie`).
+static CLIENT_COOKIE_SEQ: AtomicU32 = AtomicU32::new(1);
+
+/// Allocate the next client-side subscription cookie (0 is reserved/invalid).
+fn alloc_client_cookie() -> u32 {
+    loop {
+        let cookie = CLIENT_COOKIE_SEQ.fetch_add(1, Ordering::Relaxed);
+        if cookie != 0 {
+            return cookie;
+        }
+    }
+}
 
 /// Represents a asynchronous request dispatched to the COM worker thread.
 pub enum ComRequest {
@@ -296,6 +320,9 @@ struct ShutdownEntry {
     server_name: String,
     #[allow(dead_code)]
     sink: windows::core::IUnknown,
+    /// COM `Advise` cookie; separate from the client-visible cookie (which is
+    /// the map key) for the same reason as `SubscriptionEntry::com_cookie`.
+    com_cookie: u32,
 }
 
 /// Tuning parameters for the subscription health monitor thread (P0-1 step D).
@@ -337,6 +364,47 @@ struct MonitorEntry {
     consecutive_failures: u32,
     /// Epoch-ms before which rebuild should NOT be retried (P0-1 step E backoff window).
     next_retry_after_ms: u64,
+}
+
+/// RAII guard that removes a freshly-added OPC group on drop unless disarmed.
+///
+/// Used by read/write handlers and `create_group_and_advise`: every early `?`
+/// return (AddItems/Read/Write/Advise failure) used to skip `remove_group`,
+/// leaking a server-side group. The guard makes cleanup unconditional; on the
+/// success path the caller calls [`Self::disarm`] and takes ownership of the group.
+struct GroupGuard<'a, C: ServerConnector> {
+    server: &'a C::Server,
+    handle: GroupHandle,
+    armed: bool,
+}
+
+impl<'a, C: ServerConnector> GroupGuard<'a, C> {
+    fn new(server: &'a C::Server, handle: GroupHandle) -> Self {
+        Self {
+            server,
+            handle,
+            armed: true,
+        }
+    }
+
+    /// Keep the group alive (success path); the guard will no longer remove it.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<C: ServerConnector> Drop for GroupGuard<'_, C> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(e) = self.server.remove_group(self.handle, true)
+        {
+            tracing::warn!(
+                error = ?e,
+                operation = "group_cleanup",
+                "Failed to remove OPC group during cleanup"
+            );
+        }
+    }
 }
 
 pub struct ComWorker<C: ServerConnector + 'static> {
@@ -511,10 +579,22 @@ fn now_ms() -> u64 {
 fn is_connection_error(err: &OpcError) -> bool {
     if let OpcError::Com { source } = err {
         let code = source.code().0;
-        code == windows::core::HRESULT(0x8007_06BA_u32 as i32).0
-            || code == windows::core::HRESULT(0x8007_06BF_u32 as i32).0
-            || code == windows::core::HRESULT(0x8007_06BE_u32 as i32).0
-            || code == windows::core::HRESULT(0x8008_0005_u32 as i32).0
+        // RPC_S_SERVER_UNAVAILABLE / CALL_FAILED / CALL_FAILED_DNE,
+        // CO_E_SERVER_EXEC_FAILURE, RPC_E_DISCONNECTED, RPC_E_SERVER_DIED(_DNE),
+        // CO_E_OBJNOTCONNECTED. Missing disconnect codes used to leave the
+        // cached proxy in place and suppress automatic reconnect.
+        [
+            0x8007_06BA_u32,
+            0x8007_06BF,
+            0x8007_06BE,
+            0x8008_0005,
+            0x8001_0108,
+            0x8001_0008,
+            0x8001_0009,
+            0x8004_01FD,
+        ]
+        .iter()
+        .any(|c| code == windows::core::HRESULT(*c as i32).0)
     } else {
         false
     }
@@ -1029,9 +1109,33 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
                 }
                 std::collections::hash_map::Entry::Vacant(e) => {
                     tracing::debug!(server = %server_name, "Cache miss, connecting");
-                    let srv = connector.connect(server_name)?;
-                    tracing::info!(server = %server_name, "Connection established, added to pool");
-                    e.insert(srv)
+                    match connector.connect(server_name) {
+                        Ok(srv) => {
+                            tracing::info!(
+                                server = %server_name,
+                                "Connection established, added to pool"
+                            );
+                            e.insert(srv)
+                        }
+                        Err(err)
+                            if is_connection_error(&err) && attempt < MAX_RECONNECT_ATTEMPTS =>
+                        {
+                            // A transient connect failure (server starting up /
+                            // RPC unavailable) should be retried like an in-flight
+                            // connection error, not returned immediately.
+                            last_connection_error = Some(err);
+                            let backoff_ms = 50u64 << attempt;
+                            tracing::warn!(
+                                server = %server_name,
+                                attempt,
+                                backoff_ms,
+                                "Connect failed with connection error; retrying"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             };
             match operation(server_ref) {
@@ -1079,8 +1183,12 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
 
         let mut revised_update_rate = 0u32;
         let mut server_handle = GroupHandle::default();
+        let group_name = format!(
+            "opc-da-client-read-{}",
+            GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let group = opc_server.add_group(
-            "opc-da-client-read",
+            &group_name,
             true,
             1000,
             server_handle,
@@ -1090,6 +1198,8 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             &mut revised_update_rate,
             &mut server_handle,
         )?;
+        // Any early return below removes the freshly-added group.
+        let _cleanup: GroupGuard<'_, C> = GroupGuard::new(opc_server, server_handle);
 
         let item_id_wides: Vec<Vec<u16>> = tag_ids
             .iter()
@@ -1112,21 +1222,11 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             })
             .collect();
 
-        let (results, errors) = match group.add_items(&item_defs) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(rg) = opc_server.remove_group(server_handle, true) {
-                    tracing::warn!(error = ?rg, operation = "read_tag_values", "Failed to remove OPC group during cleanup");
-                }
-                return Err(e);
-            }
-        };
+        let (mut results, errors) = group.add_items(&item_defs)?;
 
         // RemoteArray::len() returns u32; tag_ids.len() returns usize.
         if results.len() as usize != tag_ids.len() || errors.len() as usize != tag_ids.len() {
-            if let Err(e) = opc_server.remove_group(server_handle, true) {
-                tracing::warn!(error = ?e, operation = "read_tag_values", "Failed to remove OPC group during cleanup");
-            }
+            clear_item_results(&mut results);
             return Err(OpcError::Internal(
                 "OPC server returned mismatched result array sizes".into(),
             ));
@@ -1166,14 +1266,23 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             }
         }
 
+        clear_item_results(&mut results);
+
         if server_handles.is_empty() {
-            if let Err(e) = opc_server.remove_group(server_handle, true) {
-                tracing::warn!(error = ?e, operation = "read_tag_values", "Failed to remove OPC group during cleanup");
-            }
             return Ok(tag_values);
         }
 
         let (mut item_states, read_errors) = group.read(OPC_DS_DEVICE, &server_handles)?;
+        // Server-controlled array lengths must match the request before indexing;
+        // a short/null array would otherwise panic the worker thread and kill all
+        // subscriptions (catch_unwind exits the loop).
+        let expected = server_handles.len();
+        if item_states.len() as usize != expected || read_errors.len() as usize != expected {
+            clear_item_states(&mut item_states);
+            return Err(OpcError::Internal(format!(
+                "OPC server returned mismatched read array sizes (expected {expected})"
+            )));
+        }
         let item_states_slice = item_states.as_slice();
         let read_errors_slice = read_errors.as_slice();
 
@@ -1219,9 +1328,6 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             "read_tag_values completed"
         );
-        if let Err(e) = opc_server.remove_group(server_handle, true) {
-            tracing::warn!(error = ?e, operation = "read_tag_values", "Failed to remove OPC group during cleanup");
-        }
         Ok(tag_values)
     }
 
@@ -1243,8 +1349,12 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
 
         let mut revised_update_rate = 0u32;
         let mut server_handle = GroupHandle::default();
+        let group_name = format!(
+            "opc-da-client-read-max-age-{}",
+            GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let group = opc_server.add_group(
-            "opc-da-client-read-max-age",
+            &group_name,
             true,
             1000,
             server_handle,
@@ -1254,6 +1364,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             &mut revised_update_rate,
             &mut server_handle,
         )?;
+        let _cleanup: GroupGuard<'_, C> = GroupGuard::new(opc_server, server_handle);
 
         let item_id_wides: Vec<Vec<u16>> = tag_ids
             .iter()
@@ -1275,19 +1386,9 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             })
             .collect();
 
-        let (results, errors) = match group.add_items(&item_defs) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(rg) = opc_server.remove_group(server_handle, true) {
-                    tracing::warn!(error = ?rg, operation = "read_max_age", "Failed to remove OPC group during cleanup");
-                }
-                return Err(e);
-            }
-        };
+        let (mut results, errors) = group.add_items(&item_defs)?;
         if results.len() as usize != tag_ids.len() || errors.len() as usize != tag_ids.len() {
-            if let Err(e) = opc_server.remove_group(server_handle, true) {
-                tracing::warn!(error = ?e, operation = "read_max_age", "Failed to remove OPC group during cleanup");
-            }
+            clear_item_results(&mut results);
             return Err(OpcError::Internal(
                 "OPC server returned mismatched result array sizes".into(),
             ));
@@ -1313,6 +1414,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
                 );
             }
         }
+        clear_item_results(&mut results);
 
         let tag_values = if handles.is_empty() {
             Vec::new()
@@ -1325,9 +1427,6 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             "read_max_age completed"
         );
-        if let Err(e) = opc_server.remove_group(server_handle, true) {
-            tracing::warn!(error = ?e, operation = "read_max_age", "Failed to remove OPC group during cleanup");
-        }
         Ok(tag_values)
     }
 
@@ -1347,8 +1446,12 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
 
         let mut revised_update_rate = 0u32;
         let mut server_handle = GroupHandle::default();
+        let group_name = format!(
+            "opc-da-client-write-vqt-{}",
+            GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let group = opc_server.add_group(
-            "opc-da-client-write-vqt",
+            &group_name,
             true,
             1000,
             GroupHandle(0),
@@ -1358,6 +1461,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             &mut revised_update_rate,
             &mut server_handle,
         )?;
+        let _cleanup: GroupGuard<'_, C> = GroupGuard::new(opc_server, server_handle);
 
         let mut item_id_wide: Vec<u16> = tag_id.encode_utf16().chain(std::iter::once(0)).collect();
         let item_def = tagOPCITEMDEF {
@@ -1371,15 +1475,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             wReserved: 0,
         };
 
-        let (results, errors) = match group.add_items(&[item_def]) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(rg) = opc_server.remove_group(server_handle, true) {
-                    tracing::warn!(error = ?rg, operation = "write_vqt", "Failed to remove OPC group during cleanup");
-                }
-                return Err(e);
-            }
-        };
+        let (mut results, errors) = group.add_items(&[item_def])?;
         let item_res = results
             .as_slice()
             .first()
@@ -1388,12 +1484,11 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             .as_slice()
             .first()
             .ok_or_else(|| OpcError::Internal("Server returned empty item errors".to_string()))?;
+        let item_handle = ItemHandle(item_res.hServer);
+        clear_item_results(&mut results);
 
         if item_err.is_err() {
             let msg = format!("Failed to add tag: {}", format_hresult(*item_err));
-            if let Err(e) = opc_server.remove_group(server_handle, true) {
-                tracing::warn!(error = ?e, operation = "write_vqt", "Failed to remove OPC group during cleanup");
-            }
             return Ok(WriteResult {
                 tag_id: tag_id.to_string(),
                 success: false,
@@ -1401,7 +1496,6 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             });
         }
 
-        let item_handle = ItemHandle(item_res.hServer);
         let variant = opc_value_to_variant(value);
         let ft_time_stamp = match &timestamp {
             Some(t) => t.try_to_native()?,
@@ -1417,7 +1511,10 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             ftTimeStamp: ft_time_stamp,
         };
 
-        let write_errors = group.write_vqt(&[item_handle], &[vqt.clone()])?;
+        // 不要 `vqt.clone()`：`tagOPCITEMVQT::clone` 是位拷贝，而 `VARIANT` 有
+        // `Drop → VariantClear`；临时副本在语句末 drop 会先释放 BSTR，随后下面的
+        // 显式 VariantClear 再释放同一指针 → double free（字符串 VQT 写入）。
+        let write_errors = group.write_vqt(&[item_handle], std::slice::from_ref(&vqt))?;
         // SAFETY: the server has consumed/copied the VARIANT; VariantClear releases the
         // local BSTR (for OpcValue::String) to prevent a per-write leak.
         unsafe {
@@ -1448,9 +1545,6 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             }
         };
 
-        if let Err(e) = opc_server.remove_group(server_handle, true) {
-            tracing::warn!(error = ?e, operation = "write_vqt", "Failed to remove OPC group during cleanup");
-        }
         Ok(write_result)
     }
 
@@ -1471,8 +1565,12 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
 
         let mut revised_update_rate = 0u32;
         let mut server_handle = GroupHandle::default();
+        let group_name = format!(
+            "opc-da-client-write-{}",
+            GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let group = opc_server.add_group(
-            "opc-da-client-write",
+            &group_name,
             true,
             1000,
             GroupHandle(0),
@@ -1482,6 +1580,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             &mut revised_update_rate,
             &mut server_handle,
         )?;
+        let _cleanup: GroupGuard<'_, C> = GroupGuard::new(opc_server, server_handle);
 
         let mut item_id_wide: Vec<u16> = tag_id.encode_utf16().chain(std::iter::once(0)).collect();
         let item_def = tagOPCITEMDEF {
@@ -1495,15 +1594,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             wReserved: 0,
         };
 
-        let (results, errors) = match group.add_items(&[item_def]) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(rg) = opc_server.remove_group(server_handle, true) {
-                    tracing::warn!(error = ?rg, operation = "write_tag_value", "Failed to remove OPC group during cleanup");
-                }
-                return Err(e);
-            }
-        };
+        let (mut results, errors) = group.add_items(&[item_def])?;
         let item_res = results
             .as_slice()
             .first()
@@ -1512,12 +1603,11 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             .as_slice()
             .first()
             .ok_or_else(|| OpcError::Internal("Server returned empty item errors".to_string()))?;
+        let item_handle = ItemHandle(item_res.hServer);
+        clear_item_results(&mut results);
 
         if let Err(e) = item_err.ok() {
             tracing::warn!(error = ?e, "write_tag_value: failed to add tag to group");
-            if let Err(e) = opc_server.remove_group(server_handle, true) {
-                tracing::warn!(error = ?e, operation = "write_tag_value", "Failed to remove OPC group during cleanup");
-            }
             return Ok(WriteResult {
                 tag_id: tag_id.to_string(),
                 success: false,
@@ -1525,7 +1615,6 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             });
         }
 
-        let item_handle = ItemHandle(item_res.hServer);
         let mut variant_arr = [opc_value_to_variant(value)];
 
         let write_errors = group.write(&[item_handle], &variant_arr)?;
@@ -1563,9 +1652,6 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             }
         };
 
-        if let Err(e) = opc_server.remove_group(server_handle, true) {
-            tracing::warn!(error = ?e, operation = "write_tag_value", "Failed to remove OPC group during cleanup");
-        }
         Ok(write_result)
     }
 
@@ -1589,8 +1675,12 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
 
         let mut revised_update_rate = 0u32;
         let mut server_handle = GroupHandle::default();
+        let group_name = format!(
+            "opc-da-client-write-multi-{}",
+            GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let group = opc_server.add_group(
-            "opc-da-client-write-multi",
+            &group_name,
             true,
             1000,
             GroupHandle(0),
@@ -1600,6 +1690,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             &mut revised_update_rate,
             &mut server_handle,
         )?;
+        let _cleanup: GroupGuard<'_, C> = GroupGuard::new(opc_server, server_handle);
 
         let item_id_wides: Vec<Vec<u16>> = items
             .iter()
@@ -1621,19 +1712,9 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             })
             .collect();
 
-        let (results, errors) = match group.add_items(&item_defs) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(rg) = opc_server.remove_group(server_handle, true) {
-                    tracing::warn!(error = ?rg, operation = "write_tag_values", "Failed to remove OPC group during cleanup");
-                }
-                return Err(e);
-            }
-        };
+        let (mut results, errors) = group.add_items(&item_defs)?;
         if results.len() as usize != items.len() || errors.len() as usize != items.len() {
-            if let Err(e) = opc_server.remove_group(server_handle, true) {
-                tracing::warn!(error = ?e, operation = "write_tag_values", "Failed to remove OPC group during cleanup");
-            }
+            clear_item_results(&mut results);
             return Err(OpcError::Internal(
                 "OPC server returned mismatched result array sizes".into(),
             ));
@@ -1666,10 +1747,9 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             }
         }
 
+        clear_item_results(&mut results);
+
         if handles.is_empty() {
-            if let Err(e) = opc_server.remove_group(server_handle, true) {
-                tracing::warn!(error = ?e, operation = "write_tag_values", "Failed to remove OPC group during cleanup");
-            }
             return Ok(write_results);
         }
 
@@ -1686,9 +1766,6 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             }
         }
         if write_errors.len() as usize != handles.len() {
-            if let Err(e) = opc_server.remove_group(server_handle, true) {
-                tracing::warn!(error = ?e, operation = "write_tag_values", "Failed to remove OPC group during cleanup");
-            }
             return Err(OpcError::Internal(
                 "OPC server returned mismatched write error array size".into(),
             ));
@@ -1716,12 +1793,10 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             "write_tag_values completed"
         );
-        if let Err(e) = opc_server.remove_group(server_handle, true) {
-            tracing::warn!(error = ?e, operation = "write_tag_values", "Failed to remove OPC group during cleanup");
-        }
         Ok(write_results)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_browse(
         server_name: &str,
         max_tags: usize,
@@ -1807,7 +1882,13 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             };
 
             if !use_flat {
-                Self::browse_recursive(
+                // Reset before the walk too: a previous call may have left the
+                // shared browse cursor down after an UP failure, and the walk
+                // assumes it starts at root. Always reset afterwards as well.
+                if let Err(e) = opc_server.change_browse_position(OPC_BROWSE_TO.0 as u32, "") {
+                    tracing::warn!(error = ?e, "failed to reset browse position before recursion");
+                }
+                let result = Self::browse_recursive(
                     opc_server,
                     &mut tags,
                     max_tags,
@@ -1816,7 +1897,11 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
                     data_type,
                     access_rights,
                     0,
-                )?;
+                );
+                if let Err(e) = opc_server.change_browse_position(OPC_BROWSE_TO.0 as u32, "") {
+                    tracing::warn!(error = ?e, "failed to reset browse position after recursion");
+                }
+                result?;
             }
         }
         tracing::info!(
@@ -2061,6 +2146,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             &mut revised_update_rate,
             &mut server_handle,
         )?;
+        let mut cleanup: GroupGuard<'_, C> = GroupGuard::new(opc_server, server_handle);
 
         let item_id_wides: Vec<Vec<u16>> = tag_ids
             .iter()
@@ -2082,34 +2168,23 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             })
             .collect();
 
-        let (results, errors) = match group.add_items(&item_defs) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = opc_server.remove_group(server_handle, true);
-                return Err(e);
-            }
-        };
+        let (mut results, errors) = group.add_items(&item_defs)?;
         if results.len() as usize != tag_ids.len() || errors.len() as usize != tag_ids.len() {
-            let _ = opc_server.remove_group(server_handle, true);
+            clear_item_results(&mut results);
             return Err(OpcError::Internal(
                 "OPC server returned mismatched result array sizes".into(),
             ));
         }
+        clear_item_results(&mut results);
 
         // Build the sink + advise on the group. Either failing leaves a fresh empty group, so
         // clean it up (P0-1 fix ①: a cast failure previously leaked the group).
-        let (sink_iunknown, cookie) = match Self::build_and_advise_data_callback(
+        let (sink_iunknown, cookie) = Self::build_and_advise_data_callback(
             &group,
             tag_ids.to_vec(),
             tx,
             Arc::clone(last_update),
-        ) {
-            Ok((iu, c)) => (iu, c),
-            Err(e) => {
-                let _ = opc_server.remove_group(server_handle, true);
-                return Err(e);
-            }
-        };
+        )?;
 
         // P0-1 step D-6: best-effort keep-alive so a live DA 3.0 server periodically refreshes
         // last_update (via dwcount=0 OnDataChange). DA 2.0 returns NotImplemented — ignored.
@@ -2120,6 +2195,8 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             );
         }
 
+        // Success: the caller owns the group; don't let the guard remove it.
+        cleanup.disarm();
         Ok((server_handle, group, sink_iunknown, cookie))
     }
 
@@ -2153,13 +2230,17 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
 
         // add_group + add_items + build sink + advise + keep-alive (shared with rebuild's
         // reconnect path). Cleans up the group on any failure.
-        let (server_handle, group, sink_iunknown, cookie) = Self::create_group_and_advise(
+        let (server_handle, group, sink_iunknown, com_cookie) = Self::create_group_and_advise(
             opc_server,
             tag_ids,
             update_rate,
             tx.clone(),
             &last_update,
         )?;
+        // Client-visible cookie must be unique across subscriptions: COM Advise
+        // cookies are only unique per connection point (per group), so two
+        // subscriptions can both receive the same value.
+        let cookie = alloc_client_cookie();
 
         // P0-1 step D: register for health monitoring. Uses the same `last_update` Arc as
         // the entry below, so a rebuild's `store` automatically refreshes the monitor's view.
@@ -2176,6 +2257,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             );
         }
 
+        let handle_last_update = Arc::clone(&last_update);
         subscriptions.insert(
             cookie,
             SubscriptionEntry {
@@ -2185,7 +2267,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
                 sink: sink_iunknown,
                 last_update,
                 tx,
-                com_cookie: cookie,
+                com_cookie,
                 tag_ids: tag_ids.to_vec(),
                 error_tx,
                 update_rate,
@@ -2197,7 +2279,12 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             "subscribe established"
         );
-        Ok(SubscriptionHandle { cookie, rx, errors })
+        Ok(SubscriptionHandle {
+            cookie,
+            rx,
+            errors,
+            last_update: handle_last_update,
+        })
     }
 
     fn handle_subscribe_request(
@@ -2418,12 +2505,16 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
         // SAFETY: `cast` performs QueryInterface on a locally-owned COM object.
         let sink_callback: crate::bindings::comn::IOPCShutdown = sink.into();
         let sink_iunknown: windows::core::IUnknown = sink_callback.cast()?;
-        let cookie = opc_server.advise_shutdown(&sink_iunknown)?;
+        let com_cookie = opc_server.advise_shutdown(&sink_iunknown)?;
+        // Client-visible cookie must be unique across servers; the COM Advise
+        // cookie is only unique per server-level connection point.
+        let cookie = alloc_client_cookie();
         shutdown_subs.insert(
             cookie,
             ShutdownEntry {
                 server_name: server_name.to_string(),
                 sink: sink_iunknown,
+                com_cookie,
             },
         );
         tracing::info!(cookie, server = %server_name, "shutdown subscription established");
@@ -2444,7 +2535,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
             )));
         };
         if let Some(server) = cache.get(&entry.server_name)
-            && let Err(e) = server.unadvise_shutdown(cookie)
+            && let Err(e) = server.unadvise_shutdown(entry.com_cookie)
         {
             tracing::warn!(error = ?e, "unsubscribe_shutdown: unadvise failed");
         }
@@ -2475,17 +2566,33 @@ impl<C: ServerConnector + 'static> Drop for ComWorker<C> {
         // mid-request). On a panic that escaped the catch_unwind boundary, also
         // capture the payload as a fallback to `last_panic`.
         if let Some(handle) = self.handle.take() {
-            match handle.join() {
-                Ok(()) => {}
-                Err(payload) => {
-                    let msg = stringify_panic_payload(&payload);
-                    if let Ok(mut guard) = self.last_panic.lock() {
-                        *guard = Some(msg.clone());
+            // Bound the join: a COM RPC that never returns must not hang
+            // `Drop` (and the caller's runtime) forever. Normal teardown still
+            // joins deterministically; only a truly stuck worker is detached.
+            let deadline = std::time::Instant::now() + WORKER_JOIN_TIMEOUT;
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !handle.is_finished() {
+                tracing::error!(
+                    timeout = ?WORKER_JOIN_TIMEOUT,
+                    "COM worker did not exit in time; detaching worker thread"
+                );
+                // Dropping JoinHandle detaches the thread; it will release its
+                // COM state when the stuck call eventually returns.
+            } else {
+                match handle.join() {
+                    Ok(()) => {}
+                    Err(payload) => {
+                        let msg = stringify_panic_payload(&payload);
+                        if let Ok(mut guard) = self.last_panic.lock() {
+                            *guard = Some(msg.clone());
+                        }
+                        tracing::error!(
+                            panic = %msg,
+                            "COM worker thread panicked outside the catch boundary during teardown"
+                        );
                     }
-                    tracing::error!(
-                        panic = %msg,
-                        "COM worker thread panicked outside the catch boundary during teardown"
-                    );
                 }
             }
         }
@@ -2523,6 +2630,8 @@ pub(crate) mod tests {
     pub struct MockState {
         connect_count: AtomicUsize,
         should_fail_connect: AtomicBool,
+        /// First N connects fail with a retryable RPC connection error.
+        connect_fail_remaining: AtomicUsize,
         should_fail_write: AtomicBool,
         should_fail_with_connection_error: AtomicBool,
         should_panic_on_request: AtomicBool,
@@ -2892,6 +3001,17 @@ pub(crate) mod tests {
             if self.state.should_fail_connect.load(Ordering::Relaxed) {
                 Err(OpcError::Internal("Connection failed".into()))
             } else {
+                let remaining = self.state.connect_fail_remaining.load(Ordering::Relaxed);
+                if remaining > 0 {
+                    self.state
+                        .connect_fail_remaining
+                        .store(remaining - 1, Ordering::Relaxed);
+                    return Err(OpcError::Com {
+                        source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                            0x800706BA_u32.cast_signed(),
+                        )),
+                    });
+                }
                 self.state.connect_count.fetch_add(1, Ordering::Relaxed);
                 Ok(ConfigurableMockServer {
                     state: self.state.clone(),
@@ -3935,6 +4055,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_rejects_mismatched_read_array_lengths() {
+        // `ConfigurableMockGroup::read` returns empty arrays while AddItems succeeds.
+        // The worker must return an error and remove the group instead of indexing
+        // `item_states[0]` (which panics and kills the worker / all subscriptions).
+        let state = Arc::new(MockState::default());
+        let connector = Arc::new(ConfigurableMockConnector {
+            state: state.clone(),
+        });
+        let worker = tokio::task::spawn_blocking(move || {
+            ComWorker::start_with_health(connector, HealthMonitorConfig::production()).unwrap()
+        })
+        .await
+        .unwrap();
+
+        let result = worker
+            .send_request(|reply| ComRequest::ReadTagValues {
+                server: "Mock.Server.1".to_string(),
+                tag_ids: vec!["T1".to_string()],
+                reply,
+            })
+            .await;
+        match result {
+            Err(OpcError::Internal(msg)) => {
+                assert!(
+                    msg.contains("mismatched read array sizes"),
+                    "unexpected error: {msg}"
+                );
+            }
+            other => panic!("Expected Internal mismatched read array sizes, got {other:?}"),
+        }
+        assert_eq!(
+            state.remove_group_count.load(Ordering::Relaxed),
+            1,
+            "read must remove the group on mismatched read arrays"
+        );
+    }
+
+    #[tokio::test]
     async fn test_subscribe_cleans_up_group_when_add_items_fails() {
         // Same leak class as the read/write handlers, on the subscribe path:
         // `create_group_and_advise` must `remove_group` the freshly-added group
@@ -4470,6 +4628,91 @@ pub(crate) mod tests {
         assert!(matches!(result, Err(OpcError::NotImplemented(_))));
     }
 
+    /// 两个订阅即使拿到相同的 COM `Advise` cookie（不同 group 的 connection point
+    /// 各自从 1 开始），client 侧 cookie 也必须不同；否则 map 覆盖、退订错对象。
+    #[test]
+    fn two_subscriptions_with_same_advise_cookie_get_distinct_client_cookies() {
+        let state = Arc::new(MockState::default());
+        let connector = Arc::new(ConfigurableMockConnector {
+            state: Arc::clone(&state),
+        });
+        let mut cache: HashMap<String, ConfigurableMockServer> = HashMap::new();
+        let mut subscriptions: HashMap<u32, SubscriptionEntry<ConfigurableMockConnector>> =
+            HashMap::new();
+        let registry = Arc::new(Mutex::new(HashMap::<u32, MonitorEntry>::new()));
+        let tags = vec!["Tag.A".to_string()];
+
+        state.next_cookie.store(0, Ordering::Relaxed);
+        let h1 = ComWorker::handle_subscribe_request(
+            &connector,
+            &mut cache,
+            &mut subscriptions,
+            &registry,
+            "Mock.Server.1",
+            &tags,
+            1000,
+        )
+        .expect("first subscribe");
+        state.next_cookie.store(0, Ordering::Relaxed);
+        let h2 = ComWorker::handle_subscribe_request(
+            &connector,
+            &mut cache,
+            &mut subscriptions,
+            &registry,
+            "Mock.Server.1",
+            &tags,
+            1000,
+        )
+        .expect("second subscribe");
+
+        assert_ne!(h1.cookie, h2.cookie, "client cookie 必须唯一");
+        assert_eq!(subscriptions.len(), 2, "两个订阅不能互相覆盖");
+        assert_eq!(
+            subscriptions.get(&h1.cookie).expect("h1 entry").com_cookie,
+            1
+        );
+        assert_eq!(
+            subscriptions.get(&h2.cookie).expect("h2 entry").com_cookie,
+            1
+        );
+
+        ComWorker::handle_unsubscribe(h1.cookie, &cache, &mut subscriptions, &registry)
+            .expect("unsubscribe h1");
+        assert_eq!(subscriptions.len(), 1);
+        assert!(subscriptions.contains_key(&h2.cookie));
+        ComWorker::handle_unsubscribe(h2.cookie, &cache, &mut subscriptions, &registry)
+            .expect("unsubscribe h2");
+        assert!(subscriptions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_connect_connection_error_is_retried() {
+        let state = Arc::new(MockState::default());
+        state.connect_fail_remaining.store(1, Ordering::Relaxed);
+        let connector = Arc::new(ConfigurableMockConnector {
+            state: Arc::clone(&state),
+        });
+        let worker = tokio::task::spawn_blocking(move || ComWorker::start(connector).unwrap())
+            .await
+            .unwrap();
+
+        let result = worker
+            .send_request(|reply| ComRequest::WriteTagValue {
+                server: "Mock.Server.1".to_string(),
+                tag_id: "Tag1".to_string(),
+                value: OpcValue::Int(1),
+                reply,
+            })
+            .await
+            .expect("transient connect failure should be retried");
+        assert!(result.success);
+        assert_eq!(
+            state.connect_fail_remaining.load(Ordering::Relaxed),
+            0,
+            "the retry should consume the simulated connect failure"
+        );
+    }
+
     #[tokio::test]
     async fn test_set_subscription_rate_unknown_cookie() {
         let state = Arc::new(MockState::default());
@@ -4489,6 +4732,40 @@ pub(crate) mod tests {
         assert!(
             matches!(result, Err(OpcError::InvalidState(_))),
             "unknown cookie must yield InvalidState, got {result:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod connection_error_tests {
+    use super::*;
+
+    #[test]
+    fn is_connection_error_recognizes_disconnect_codes() {
+        for code in [
+            0x8007_06BA_u32, // RPC_S_SERVER_UNAVAILABLE
+            0x8001_0108,     // RPC_E_DISCONNECTED
+            0x8004_01FD,     // CO_E_OBJNOTCONNECTED
+            0x8001_0008,     // RPC_E_SERVER_DIED
+        ] {
+            let err = OpcError::Com {
+                source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                    code.cast_signed(),
+                )),
+            };
+            assert!(
+                is_connection_error(&err),
+                "code 0x{code:08X} should be retryable"
+            );
+        }
+        let other = OpcError::Com {
+            source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8000_4005_u32.cast_signed(),
+            )),
+        };
+        assert!(
+            !is_connection_error(&other),
+            "E_FAIL must not trigger reconnect"
         );
     }
 }

@@ -56,18 +56,18 @@ pub trait ClientTrait<Server: TryFrom<windows::core::IUnknown, Error = windows::
                         &mut results,
                     )?;
                 }
+                // SAFETY: CoCreateInstanceEx wrote pItf; take moves the owned
+                // interface out instead of leaking it via ManuallyDrop.
+                let itf = unsafe { std::mem::ManuallyDrop::take(&mut results[0].pItf) };
                 if results[0].hr.is_err() {
                     return Err(OpcError::Com {
                         source: results[0].hr.into(),
                     });
                 }
-                results[0]
-                    .pItf
-                    .as_ref()
-                    .ok_or_else(|| {
-                        OpcError::Internal("CoCreateInstanceEx returned null IOPCServerList".into())
-                    })?
-                    .cast()?
+                itf.ok_or_else(|| {
+                    OpcError::Internal("CoCreateInstanceEx returned null IOPCServerList".into())
+                })?
+                .cast()?
             }
             _ => unsafe {
                 windows::Win32::System::Com::CoCreateInstance(
@@ -182,7 +182,10 @@ pub trait ClientTrait<Server: TryFrom<windows::core::IUnknown, Error = windows::
             });
         }
 
-        match results[0].pItf.as_ref() {
+        // SAFETY: CoCreateInstanceEx wrote pItf; take moves the owned interface
+        // out instead of leaking it via ManuallyDrop.
+        let itf = unsafe { std::mem::ManuallyDrop::take(&mut results[0].pItf) };
+        match itf {
             Some(itf) => itf
                 .cast::<windows::core::IUnknown>()?
                 .try_into()

@@ -146,9 +146,16 @@ fn forward_data_change(
     {
         return;
     }
-    let Ok(tx) = tx.lock() else {
+    let Ok(tx) = tx.lock().map(|guard| guard.clone()) else {
         return;
     };
+    let mut dropped = 0u32;
+    // Batch caches: within one OnDataChange batch, type/quality/timestamp are
+    // usually identical for most items. Formatting chrono::Local per value is a
+    // measurable CPU hotspot; reuse the formatted string and only clone it.
+    let mut last_ts: Option<(u32, u32, String)> = None;
+    let mut last_type: Option<(u16, String)> = None;
+    let mut last_quality: Option<(u16, String)> = None;
     for i in 0..dwcount as usize {
         // SAFETY: OPC guarantees `dwcount` valid elements in each parallel array passed
         // to the callback; `i < dwcount`, so each `.add(i)` dereference is in bounds.
@@ -162,15 +169,60 @@ fn forward_data_change(
         let value = unsafe { &*pvvalues.add(i) };
         let quality = unsafe { *pwqualities.add(i) };
         let timestamp = unsafe { *pfttimestamps.add(i) };
+        // SAFETY: `value` is a valid VARIANT element of the callback array.
+        let vt = unsafe { value.Anonymous.Anonymous.vt.0 };
+        let data_type = if let Some((cached_vt, text)) = &last_type
+            && *cached_vt == vt
+        {
+            text.clone()
+        } else {
+            let text = variant_type_name(value);
+            last_type = Some((vt, text.clone()));
+            text
+        };
+        let quality_text = if let Some((cached_q, text)) = &last_quality
+            && *cached_q == quality
+        {
+            text.clone()
+        } else {
+            let text = quality_to_string(quality);
+            last_quality = Some((quality, text.clone()));
+            text
+        };
+        let timestamp_text = if let Some((lo, hi, text)) = &last_ts
+            && *lo == timestamp.dwLowDateTime
+            && *hi == timestamp.dwHighDateTime
+        {
+            text.clone()
+        } else {
+            let text = filetime_to_string(timestamp);
+            last_ts = Some((
+                timestamp.dwLowDateTime,
+                timestamp.dwHighDateTime,
+                text.clone(),
+            ));
+            text
+        };
         let tv = TagValue {
             tag_id: tag_id.clone(),
             value: variant_to_string(value),
-            data_type: variant_type_name(value),
-            quality: quality_to_string(quality),
-            timestamp: filetime_to_string(timestamp),
+            data_type,
+            quality: quality_text,
+            timestamp: timestamp_text,
         };
         // Non-blocking: a stalled consumer must not freeze the COM worker thread.
-        let _ = tx.try_send(tv);
+        // The lock was released above, so formatting does not block other callbacks.
+        if tx.try_send(tv).is_err() {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            method = "OnDataChange",
+            dropped,
+            dwcount,
+            "consumer channel full; dropped tag values"
+        );
     }
 }
 

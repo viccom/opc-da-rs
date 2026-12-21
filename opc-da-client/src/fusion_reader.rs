@@ -34,7 +34,7 @@
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -117,9 +117,11 @@ impl FusionReader {
     ) -> OpcResult<(Self, mpsc::Receiver<FusionEvent>)> {
         let sub_client = build_client(host, creds.clone())?;
         let read_client = build_client(host, creds)?;
-        let update_rate = opts.update_rate;
+        // Clamp options that would panic (`mpsc::channel(0)`) or busy-loop
+        // (fallback poll with update_rate=0).
+        let update_rate = opts.update_rate.max(1);
         let fallback_timeout = opts.fallback_timeout;
-        let (tx, rx) = mpsc::channel(opts.buffer);
+        let (tx, rx) = mpsc::channel(opts.buffer.max(1));
         let server_owned = server.to_string();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = shutdown.clone();
@@ -193,6 +195,12 @@ impl<C: ServerConnector + 'static> Drop for DetachingClient<C> {
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
 fn build_client(
     host: &str,
     creds: Option<AuthCredentials>,
@@ -217,7 +225,7 @@ async fn run_fusion<C: ServerConnector + 'static>(
     shutdown: Arc<AtomicBool>,
 ) {
     let mut mode_subscribe;
-    let (mut rx_sub, mut errors, cookie) = match tokio::time::timeout(
+    let (mut rx_sub, mut errors, cookie, last_update) = match tokio::time::timeout(
         SUBSCRIBE_TIMEOUT,
         sub_client
             .client()
@@ -225,19 +233,24 @@ async fn run_fusion<C: ServerConnector + 'static>(
     )
     .await
     {
-        Ok(Ok(SubscriptionHandle { cookie, rx, errors })) => {
+        Ok(Ok(SubscriptionHandle {
+            cookie,
+            rx,
+            errors,
+            last_update,
+        })) => {
             // Subscribed 必达；若接收端已关则直接退出。
             if tx.send(FusionEvent::Subscribed).await.is_err() {
                 let _ = sub_client.client().unsubscribe(cookie).await;
                 return;
             }
             mode_subscribe = true;
-            (Some(rx), Some(errors), Some(cookie))
+            (Some(rx), Some(errors), Some(cookie), Some(last_update))
         }
         Ok(Err(e)) => {
             let _ = tx.send(FusionEvent::Fallback(e)).await;
             mode_subscribe = false;
-            (None, None, None)
+            (None, None, None, None)
         }
         Err(_) => {
             let _ = tx
@@ -246,11 +259,11 @@ async fn run_fusion<C: ServerConnector + 'static>(
                 )))
                 .await;
             mode_subscribe = false;
-            (None, None, None)
+            (None, None, None, None)
         }
     };
 
-    let mut last_data = Instant::now();
+    let timeout_ms = u64::try_from(fallback_timeout.as_millis()).unwrap_or(u64::MAX);
     loop {
         if shutdown.load(Ordering::Relaxed) || tx.is_closed() {
             break;
@@ -268,8 +281,15 @@ async fn run_fusion<C: ServerConnector + 'static>(
                 mode_subscribe = false;
                 continue;
             };
-            let since = last_data.elapsed();
-            if since >= fallback_timeout {
+            let Some(last_update) = last_update.as_ref() else {
+                mode_subscribe = false;
+                continue;
+            };
+            // Use the callback liveness timestamp, not just Data events:
+            // DA3 keep-alive (`dwcount=0` OnDataChange) stamps it without
+            // producing a TagValue, and must not trigger a false fallback.
+            let silent_ms = now_ms().saturating_sub(last_update.load(Ordering::Relaxed));
+            if silent_ms >= timeout_ms {
                 let _ = tx
                     .send(FusionEvent::Fallback(OpcError::Connection(format!(
                         "回调静默 {}s",
@@ -279,10 +299,9 @@ async fn run_fusion<C: ServerConnector + 'static>(
                 mode_subscribe = false;
                 continue;
             }
-            let left = fallback_timeout.saturating_sub(since);
+            let left = Duration::from_millis(timeout_ms.saturating_sub(silent_ms));
             match tokio::time::timeout(left, rx_recv.recv()).await {
                 Ok(Some(tv)) => {
-                    last_data = Instant::now();
                     // Data 用 try_send：满则丢，避免 task 阻塞。
                     let _ = tx.try_send(FusionEvent::Data(tv));
                 }
@@ -295,6 +314,11 @@ async fn run_fusion<C: ServerConnector + 'static>(
                     mode_subscribe = false;
                 }
                 Err(_) => {
+                    // Re-check liveness: a keep-alive may have arrived just as the
+                    // timeout fired (no TagValue was queued for it).
+                    if now_ms().saturating_sub(last_update.load(Ordering::Relaxed)) < timeout_ms {
+                        continue;
+                    }
                     let _ = tx
                         .send(FusionEvent::Fallback(OpcError::Connection(format!(
                             "回调静默 {}s",

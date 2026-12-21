@@ -393,18 +393,14 @@ impl ServerConnector for ComConnector {
             name: host.to_string(),
             auth_info,
         };
-        let guid_iter = client.get_servers(Some(server_info)).map_err(|e| {
+        let server_list = client.create_server_list(Some(server_info)).map_err(|e| {
             tracing::warn!(error = ?e, host = %host, "IOPCServerList enumeration failed");
             e
         })?;
+        let guids = enumerate_catids(&server_list)?;
 
         let mut servers = Vec::new();
-        for guid in guid_iter.flatten() {
-            // SAFETY: `crate::opc_da::GUID` and `windows::core::GUID` are both
-            // `#[repr(C)]` structs with identical layout (4-byte, 2-byte, 2-byte,
-            // 8-byte array). This is validated by a `const_assert_eq!` in
-            // `opc_da/client/iterator.rs`.
-            let win_guid: windows::core::GUID = unsafe { std::mem::transmute_copy(&guid) };
+        for win_guid in guids {
             if win_guid == windows::core::GUID::zeroed() {
                 continue;
             }
@@ -437,22 +433,10 @@ impl ServerConnector for ComConnector {
             e
         })?;
 
-        let versions = [crate::opc_da::client::v2::Client::CATALOG_ID];
-        // SAFETY: EnumClassesOfCategories 按 OPC DA CATID 枚举 server CLSID。
-        let iter = unsafe {
-            server_list
-                .EnumClassesOfCategories(&versions, &versions)
-                .map_err(|e| {
-                    windows::core::Error::new(e.code(), "Failed to enumerate server classes")
-                })?
-        };
-        let guid_iter = crate::opc_da::client::GuidIterator::new(iter);
+        let guids = enumerate_catids(&server_list)?;
 
         let mut servers: Vec<crate::ServerDesc> = Vec::new();
-        for guid in guid_iter.flatten() {
-            // SAFETY: `crate::opc_da::GUID` 与 `windows::core::GUID` 布局一致
-            //（const_assert_eq! in client/iterator.rs）。
-            let win_guid: windows::core::GUID = unsafe { std::mem::transmute_copy(&guid) };
+        for win_guid in guids {
             if win_guid == windows::core::GUID::zeroed() {
                 continue;
             }
@@ -1011,4 +995,47 @@ impl TryFrom<windows::core::IUnknown> for ComGroup {
             data_object: unknown.cast().ok(),
         })
     }
+}
+
+/// Enumerate OPC DA server CLSIDs registered under both DA 2.0 and DA 3.0
+/// CATIDs (deduplicated). A pure DA 3.0 server only registers the DA30 CATID,
+/// so a single DA20 query would miss it.
+fn enumerate_catids(
+    server_list: &crate::bindings::comn::IOPCServerList,
+) -> OpcResult<Vec<windows::core::GUID>> {
+    let mut out = Vec::new();
+    let mut last_err = None;
+    for catid in [
+        crate::opc_da::client::v2::Client::CATALOG_ID,
+        crate::opc_da::client::v3::Client::CATALOG_ID,
+    ] {
+        let versions = [catid];
+        // SAFETY: server_list is a live IOPCServerList; `versions` is a valid
+        // CATID slice and the returned enumerator is owned by the iterator.
+        let result = unsafe { server_list.EnumClassesOfCategories(&versions, &versions) };
+        match result {
+            Ok(iter) => {
+                for guid in crate::opc_da::client::GuidIterator::new(iter).flatten() {
+                    if guid != windows::core::GUID::zeroed() && !out.contains(&guid) {
+                        out.push(guid);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    error = ?e,
+                    "EnumClassesOfCategories failed for one OPC DA CATID"
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(e) = last_err
+    {
+        return Err(OpcError::Com {
+            source: windows::core::Error::new(e.code(), "Failed to enumerate server classes"),
+        });
+    }
+    Ok(out)
 }

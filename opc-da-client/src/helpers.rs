@@ -286,17 +286,50 @@ pub fn filetime_to_string(ft: FILETIME) -> String {
         return "N/A".to_string();
     }
     let intervals = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
-    let unix_secs = (intervals / 10_000_000).saturating_sub(11_644_473_600);
+    let unix_secs_u64 = (intervals / 10_000_000).saturating_sub(11_644_473_600);
+    let unix_secs = i64::try_from(unix_secs_u64).unwrap_or(i64::MAX);
     let nanos = ((intervals % 10_000_000) * 100) as u32;
 
-    chrono::DateTime::from_timestamp(unix_secs as i64, nanos).map_or_else(
+    let Some(offset) = local_offset_seconds(unix_secs) else {
+        return "Invalid".to_string();
+    };
+    chrono::DateTime::from_timestamp(unix_secs, nanos).map_or_else(
         || "Invalid".to_string(),
         |utc| {
-            utc.with_timezone(&chrono::Local)
+            utc.with_timezone(&offset)
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
         },
     )
+}
+
+/// Cached local timezone offset for `unix_secs` (second precision key).
+///
+/// `chrono::Local` resolves the OS timezone on each construction; a subscription
+/// batch stamps thousands of timestamps within the same second, so cache the
+/// offset per minute per thread. DST transitions are minute-granular and rare;
+/// arbitrary historical timestamps still resolve their own offset.
+fn local_offset_seconds(unix_secs: i64) -> Option<chrono::FixedOffset> {
+    use std::cell::RefCell;
+    thread_local! {
+        static TZ_CACHE: RefCell<Option<(i64, Option<chrono::FixedOffset>)>> =
+            const { RefCell::new(None) };
+    }
+    let key = unix_secs.div_euclid(60);
+    TZ_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((cached_key, offset)) = *cache
+            && cached_key == key
+        {
+            return offset;
+        }
+        let offset = chrono::DateTime::from_timestamp(unix_secs, 0).and_then(|utc| {
+            let local = utc.with_timezone(&chrono::Local);
+            chrono::FixedOffset::east_opt(local.offset().local_minus_utc())
+        });
+        *cache = Some((key, offset));
+        offset
+    })
 }
 
 /// Convert an [`OpcValue`] into a COM [`VARIANT`] for writing.
@@ -464,7 +497,7 @@ mod tests {
         };
         assert_eq!(
             friendly_com_hint(&err),
-            Some("COM marshalling error — try restarting the OPC server")
+            Some("RPC call failed — the OPC server may have crashed or restarted mid-call")
         );
 
         let err = OpcError::Com {

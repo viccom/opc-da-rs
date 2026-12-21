@@ -1,6 +1,7 @@
 use crate::opc_da::{
     com_utils::RemoteArray,
     errors::{OpcError, OpcResult},
+    typedefs::ItemHandle,
 };
 
 /// Item deadband management functionality (OPC DA 3.0).
@@ -24,7 +25,7 @@ pub trait ItemDeadbandMgtTrait {
     /// Returns E_INVALIDARG if arrays have different lengths
     fn set_item_deadband(
         &self,
-        server_handles: &[u32],
+        server_handles: &[ItemHandle],
         deadbands: &[f32],
     ) -> OpcResult<RemoteArray<windows::core::HRESULT>> {
         if server_handles.len() != deadbands.len() {
@@ -47,7 +48,7 @@ pub trait ItemDeadbandMgtTrait {
         unsafe {
             self.interface()?.SetItemDeadband(
                 len,
-                server_handles.as_ptr(),
+                server_handles.as_ptr().cast::<u32>(),
                 deadbands.as_ptr(),
                 errors.as_mut_ptr(),
             )?;
@@ -67,7 +68,7 @@ pub trait ItemDeadbandMgtTrait {
     /// - Array of HRESULT values indicating per-item status
     fn get_item_deadband(
         &self,
-        server_handles: &[u32],
+        server_handles: &[ItemHandle],
     ) -> OpcResult<(RemoteArray<f32>, RemoteArray<windows::core::HRESULT>)> {
         let len = server_handles.len().try_into()?;
 
@@ -77,7 +78,7 @@ pub trait ItemDeadbandMgtTrait {
         unsafe {
             self.interface()?.GetItemDeadband(
                 len,
-                server_handles.as_ptr(),
+                server_handles.as_ptr().cast::<u32>(),
                 deadbands.as_mut_ptr(),
                 errors.as_mut_ptr(),
             )?;
@@ -95,7 +96,7 @@ pub trait ItemDeadbandMgtTrait {
     /// Array of HRESULT values indicating per-item status
     fn clear_item_deadband(
         &self,
-        server_handles: &[u32],
+        server_handles: &[ItemHandle],
     ) -> OpcResult<RemoteArray<windows::core::HRESULT>> {
         let len = server_handles.len().try_into()?;
 
@@ -104,7 +105,7 @@ pub trait ItemDeadbandMgtTrait {
         unsafe {
             self.interface()?.ClearItemDeadband(
                 len,
-                server_handles.as_ptr(),
+                server_handles.as_ptr().cast::<u32>(),
                 errors.as_mut_ptr(),
             )?;
         }

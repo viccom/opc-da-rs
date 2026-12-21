@@ -81,7 +81,11 @@ pub fn friendly_hresult_hint(hr: HRESULT) -> Option<&'static str> {
         0x800706BA => {
             Some("RPC server unavailable — the target host may be offline or blocking RPC")
         }
-        0x800706F4 => Some("COM marshalling error — try restarting the OPC server"),
+        0x800706F4 => {
+            Some("RPC call failed — the OPC server may have crashed or restarted mid-call")
+        }
+        0x80010108 => Some("COM connection lost (RPC_E_DISCONNECTED) — reconnect to the server"),
+        0x800401FD => Some("COM object is not connected (CO_E_OBJNOTCONNECTED)"),
         0x80040154 => Some("Server is not registered on this machine"),
         0x80004003 => Some("Invalid pointer (E_POINTER)"),
         0xC0040001 => Some("The value of the handle is invalid (OPC_E_INVALIDHANDLE)"),
@@ -91,7 +95,11 @@ pub fn friendly_hresult_hint(hr: HRESULT) -> Option<&'static str> {
         0xC0040006 => Some("Server rejected write — the item may be read-only (OPC_E_BADRIGHTS)"),
         0xC0040007 => Some("Item ID not found in server address space (OPC_E_UNKNOWNITEMID)"),
         0xC0040008 => Some("Item ID syntax is invalid for this server (OPC_E_INVALIDITEMID)"),
+        0xC004000A => Some("Access path is unknown or unsupported (OPC_E_UNKNOWNPATH)"),
+        0xC004000C => Some("An OPC group with this name already exists (OPC_E_DUPLICATENAME)"),
+        0xC0040203 => Some("Invalid item property id (OPC_E_INVALID_PID)"),
         0xC0040403 => Some("Invalid browse continuation point (OPC_E_INVALIDCONTINUATIONPOINT)"),
+        0x0004000F => Some("OPC object is still in use (OPC_S_INUSE)"),
         _ => None,
     }
 }

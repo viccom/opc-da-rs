@@ -1,6 +1,7 @@
 use crate::opc_da::{
     com_utils::RemoteArray,
     errors::{OpcError, OpcResult},
+    typedefs::ItemHandle,
 };
 use windows_core::BOOL;
 
@@ -26,7 +27,7 @@ pub trait ItemSamplingMgtTrait {
     /// Returns E_INVALIDARG if arrays have different lengths
     fn set_item_sampling_rate(
         &self,
-        server_handles: &[u32],
+        server_handles: &[ItemHandle],
         sampling_rates: &[u32],
     ) -> OpcResult<(RemoteArray<u32>, RemoteArray<windows::core::HRESULT>)> {
         if server_handles.len() != sampling_rates.len() {
@@ -43,7 +44,7 @@ pub trait ItemSamplingMgtTrait {
         unsafe {
             self.interface()?.SetItemSamplingRate(
                 len,
-                server_handles.as_ptr(),
+                server_handles.as_ptr().cast::<u32>(),
                 sampling_rates.as_ptr(),
                 revised_rates.as_mut_ptr(),
                 errors.as_mut_ptr(),
@@ -64,7 +65,7 @@ pub trait ItemSamplingMgtTrait {
     /// - Array of per-item error codes
     fn get_item_sampling_rate(
         &self,
-        server_handles: &[u32],
+        server_handles: &[ItemHandle],
     ) -> OpcResult<(RemoteArray<u32>, RemoteArray<windows::core::HRESULT>)> {
         let len = server_handles.len().try_into()?;
 
@@ -74,7 +75,7 @@ pub trait ItemSamplingMgtTrait {
         unsafe {
             self.interface()?.GetItemSamplingRate(
                 len,
-                server_handles.as_ptr(),
+                server_handles.as_ptr().cast::<u32>(),
                 sampling_rates.as_mut_ptr(),
                 errors.as_mut_ptr(),
             )?;
@@ -92,7 +93,7 @@ pub trait ItemSamplingMgtTrait {
     /// Array of per-item error codes
     fn clear_item_sampling_rate(
         &self,
-        server_handles: &[u32],
+        server_handles: &[ItemHandle],
     ) -> OpcResult<RemoteArray<windows::core::HRESULT>> {
         let len = server_handles.len().try_into()?;
 
@@ -101,7 +102,7 @@ pub trait ItemSamplingMgtTrait {
         unsafe {
             self.interface()?.ClearItemSamplingRate(
                 len,
-                server_handles.as_ptr(),
+                server_handles.as_ptr().cast::<u32>(),
                 errors.as_mut_ptr(),
             )?;
         }
@@ -122,7 +123,7 @@ pub trait ItemSamplingMgtTrait {
     /// Returns E_INVALIDARG if arrays have different lengths
     fn set_item_buffer_enable(
         &self,
-        server_handles: &[u32],
+        server_handles: &[ItemHandle],
         enable: &[bool],
     ) -> OpcResult<RemoteArray<windows::core::HRESULT>> {
         if server_handles.len() != enable.len() {
@@ -139,7 +140,7 @@ pub trait ItemSamplingMgtTrait {
         unsafe {
             self.interface()?.SetItemBufferEnable(
                 len,
-                server_handles.as_ptr(),
+                server_handles.as_ptr().cast::<u32>(),
                 enable_bool.as_ptr(),
                 errors.as_mut_ptr(),
             )?;
@@ -159,7 +160,7 @@ pub trait ItemSamplingMgtTrait {
     /// - Array of per-item error codes
     fn get_item_buffer_enable(
         &self,
-        server_handles: &[u32],
+        server_handles: &[ItemHandle],
     ) -> OpcResult<(
         RemoteArray<windows_core::BOOL>,
         RemoteArray<windows::core::HRESULT>,
@@ -172,7 +173,7 @@ pub trait ItemSamplingMgtTrait {
         unsafe {
             self.interface()?.GetItemBufferEnable(
                 len,
-                server_handles.as_ptr(),
+                server_handles.as_ptr().cast::<u32>(),
                 enable.as_mut_ptr(),
                 errors.as_mut_ptr(),
             )?;

@@ -179,7 +179,14 @@ impl<T: Sized> RemotePointer<T> {
     }
 
     pub(crate) fn copy_slice(value: &[T]) -> Self {
+        if value.is_empty() {
+            return Self::null();
+        }
         let pointer = unsafe { CoTaskMemAlloc(core::mem::size_of_val(value)) };
+        if pointer.is_null() {
+            // OOM: return a null pointer instead of copying into null.
+            return Self::null();
+        }
         unsafe {
             core::ptr::copy_nonoverlapping(value.as_ptr(), pointer as _, value.len());
         }
@@ -191,6 +198,12 @@ impl<T: Sized> RemotePointer<T> {
     #[inline(always)]
     pub fn as_mut_ptr(&mut self) -> *mut *mut T {
         &mut self.inner
+    }
+
+    /// Whether the wrapped pointer is null.
+    #[inline(always)]
+    pub fn is_null(&self) -> bool {
+        self.inner.is_null()
     }
 
     /// Returns an `Option` referencing the inner value if it is not null.
@@ -328,6 +341,21 @@ pub fn clear_item_states(arr: &mut RemoteArray<crate::bindings::da::tagOPCITEMST
         // SAFETY: vDataValue is COM-allocated; VariantClear releases its resources.
         unsafe {
             let _ = VariantClear(&mut s.vDataValue);
+        }
+    }
+}
+
+/// Release the per-item `pBlob` in each `tagOPCITEMRESULT` returned by `AddItems`/
+/// `ValidateItems`. The array itself is freed by `RemoteArray`'s `Drop`, but
+/// `RemotePointer::drop` does not release embedded server allocations.
+pub fn clear_item_results(arr: &mut RemoteArray<crate::bindings::da::tagOPCITEMRESULT>) {
+    for r in arr.as_mut_slice() {
+        if !r.pBlob.is_null() {
+            // SAFETY: pBlob is COM-allocated per OPC DA item-result ownership rules.
+            unsafe {
+                CoTaskMemFree(Some(r.pBlob.cast()));
+            }
+            r.pBlob = core::ptr::null_mut();
         }
     }
 }
@@ -615,7 +643,13 @@ impl TryFromNative<windows::Win32::Foundation::FILETIME> for std::time::SystemTi
         native: &windows::Win32::Foundation::FILETIME,
     ) -> windows::core::Result<Self> {
         let ft = ((native.dwHighDateTime as u64) << 32) | (u64::from(native.dwLowDateTime));
-        let duration_since_1601 = std::time::Duration::from_nanos(ft * 100);
+        let nanos = ft.checked_mul(100).ok_or_else(|| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                "FILETIME out of range",
+            )
+        })?;
+        let duration_since_1601 = std::time::Duration::from_nanos(nanos);
 
         let windows_to_unix_epoch_diff = std::time::Duration::from_secs(11_644_473_600);
         let duration_since_unix_epoch = duration_since_1601
@@ -664,5 +698,24 @@ impl TryToNative<windows::Win32::Foundation::FILETIME> for std::time::SystemTime
 impl TryFromNative<windows::core::PWSTR> for String {
     fn try_from_native(native: &windows::core::PWSTR) -> windows::core::Result<Self> {
         RemotePointer::from(*native).try_into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filetime_conversion_rejects_overflow() {
+        let ft = windows::Win32::Foundation::FILETIME {
+            dwLowDateTime: u32::MAX,
+            dwHighDateTime: u32::MAX,
+        };
+        let result: windows::core::Result<std::time::SystemTime> =
+            <std::time::SystemTime as TryFromNative<windows::Win32::Foundation::FILETIME>>::try_from_native(&ft);
+        assert!(
+            result.is_err(),
+            "overflowing FILETIME must return an error, not panic/wrap"
+        );
     }
 }

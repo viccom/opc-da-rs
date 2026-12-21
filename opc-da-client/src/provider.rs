@@ -145,13 +145,20 @@ pub struct ItemProperty {
 /// [`TagValue`]s and passes `cookie` to [`OpcProvider::unsubscribe`] to tear it down.
 #[derive(Debug)]
 pub struct SubscriptionHandle {
-    /// Connection cookie from `IConnectionPoint::Advise`; pass to `unsubscribe`.
+    /// Client-side subscription cookie; pass to `unsubscribe`. This is unique
+    /// across all subscriptions of this client (not the raw COM `Advise` cookie,
+    /// which is only unique per connection point/group).
     pub cookie: u32,
     /// Receiver for server-pushed tag values (`rx.recv().await`).
     pub rx: tokio::sync::mpsc::Receiver<TagValue>,
     /// Receiver for subscription-level errors (P0-1 step E), e.g. a rebuild that failed
     /// after a silently-dead callback. Drain alongside `rx`; `rx` stays pure [`TagValue`].
     pub errors: tokio::sync::mpsc::Receiver<OpcError>,
+    /// Last callback liveness timestamp (ms since UNIX_EPOCH), stamped by every
+    /// `OnDataChange` including DA3 keep-alive (`dwcount=0`) frames. Lets callers
+    /// distinguish "quiet but alive" from a dead callback without adding synthetic
+    /// data items to `rx`.
+    pub last_update: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Handle for a server-shutdown notification subscription.
@@ -160,7 +167,9 @@ pub struct SubscriptionHandle {
 /// string when the server calls `IOPCShutdown::ShutdownRequest`.
 #[derive(Debug)]
 pub struct ShutdownHandle {
-    /// Connection cookie from `IConnectionPoint::Advise`; pass to `unsubscribe_shutdown`.
+    /// Client-side shutdown subscription cookie; pass to `unsubscribe_shutdown`.
+    /// Unique across all shutdown subscriptions of this client (the raw COM
+    /// `Advise` cookie is only unique per server-level connection point).
     pub cookie: u32,
     /// Receiver for the shutdown reason string(s).
     pub rx: tokio::sync::mpsc::Receiver<String>,

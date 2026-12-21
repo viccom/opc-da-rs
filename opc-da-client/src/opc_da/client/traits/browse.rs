@@ -113,13 +113,24 @@ pub trait BrowseTrait {
         }
 
         if count > 0 {
-            unsafe { elements.set_len(count) };
+            // Server-controlled count: never expose more than requested when a
+            // max was given (0 means unlimited).
+            let len = if max_elements == 0 {
+                count
+            } else {
+                count.min(max_elements)
+            };
+            // SAFETY: the server-allocated array has at least `count` elements;
+            // `len <= count`.
+            unsafe { elements.set_len(len) };
         }
 
-        Ok((
-            more_elements.into(),
-            continuation_point.try_into()?,
-            elements,
-        ))
+        let continuation = if continuation_point.is_null() {
+            None
+        } else {
+            Some(continuation_point.try_into()?)
+        };
+
+        Ok((more_elements.into(), continuation, elements))
     }
 }

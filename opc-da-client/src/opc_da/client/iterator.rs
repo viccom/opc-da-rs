@@ -2,6 +2,7 @@ use crate::opc_da::{
     com_utils::{RemoteArray, RemotePointer, TryToLocal as _},
     errors::{OpcError, OpcResult},
 };
+use windows::Win32::System::Variant::VariantClear;
 use windows::core::Interface as _;
 
 const MAX_CACHE_SIZE: usize = 16;
@@ -47,6 +48,9 @@ impl Iterator for GuidIterator {
             };
 
             if code.is_ok() {
+                // Server/proxy-controlled count: clamp to the buffer we passed so
+                // a bogus count cannot index past `cache`.
+                self.count = self.count.min(self.cache.len() as u32);
                 if self.count == 0 {
                     self.done = true;
                     return None;
@@ -115,6 +119,9 @@ impl Iterator for StringIterator {
                 );
 
                 if code.is_ok() {
+                    // Server/proxy-controlled count: clamp to the buffer we passed
+                    // before slicing `cache[..count]`.
+                    self.count = self.count.min(self.cache.len() as u32);
                     if self.count == 0 {
                         self.done = true;
                         return None;
@@ -202,6 +209,8 @@ impl<Group: TryFrom<windows::core::IUnknown, Error = windows::core::Error>> Iter
             };
 
             if code.is_ok() {
+                // Server/proxy-controlled count: clamp to the cache capacity.
+                self.count = self.count.min(self.cache.len() as u32);
                 if self.count == 0 {
                     self.done = true;
                     return None;
@@ -275,6 +284,11 @@ impl Iterator for ItemAttributeIterator {
                         self.done = true;
                         return None;
                     }
+                    if attrs.len() > MAX_CACHE_SIZE as u32 {
+                        // SAFETY: Next was called with celt == MAX_CACHE_SIZE; a
+                        // larger reported count is clamped to the requested capacity.
+                        unsafe { attrs.set_len(MAX_CACHE_SIZE as u32) };
+                    }
 
                     self.cache = attrs;
                     self.index = 0;
@@ -286,8 +300,16 @@ impl Iterator for ItemAttributeIterator {
             }
         }
 
+        let idx = self.index as usize;
         let current: windows::core::Result<crate::opc_da::typedefs::ItemAttributes> =
-            self.cache.as_slice()[self.index as usize].try_to_local();
+            self.cache.as_slice()[idx].try_to_local();
+        // `try_to_local` deep-copies vEUInfo (VariantCopy) but the server-owned
+        // VARIANT in the attribute array is not cleared by RemoteArray's drop;
+        // release it now so BSTR/SAFEARRAY resources inside EU info don't leak.
+        // SAFETY: idx is within the fetched cache slice; vEUInfo is a valid VARIANT.
+        unsafe {
+            let _ = VariantClear(&mut self.cache.as_mut_slice()[idx].vEUInfo);
+        }
         self.index += 1;
         Some(current.map_err(OpcError::from))
     }
