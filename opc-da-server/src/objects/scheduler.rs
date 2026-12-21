@@ -356,7 +356,15 @@ fn push_one(job: &PublishJob) {
                 let (val, qual, t) = job.data_source.read(&entry.item_id);
                 let nv = crate::data_source::normalize_variant(&val);
                 let range = job.data_source.item_range(&entry.item_id);
-                if crate::data_source::should_push(entry.last_pushed, nv, qual, deadband, range) {
+                // per-item deadband（IOPCItemDeadbandMgt）优先于 group 的百分比。
+                let item_deadband = entry.deadband.unwrap_or(deadband);
+                if crate::data_source::should_push(
+                    entry.last_pushed,
+                    nv,
+                    qual,
+                    item_deadband,
+                    range,
+                ) {
                     entry.last_pushed = Some(crate::data_source::PushState {
                         value: nv.unwrap_or(0.0),
                         quality: qual,

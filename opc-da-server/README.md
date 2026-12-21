@@ -13,12 +13,11 @@ Native OPC DA **Custom Server** library for Rust — implement OPC DA servers as
 | Host | Interfaces |
 | :--- | :--- |
 | Server object | `IOPCServer` (AddGroup / RemoveGroup / GetStatus / GetGroupByName / CreateGroupEnumerator), `IOPCCommon` (locale + client name), `IOPCServerPublicGroups` (GetPublicGroupByName / RemovePublicGroup), `IConnectionPointContainer` (IOPCShutdown), `IOPCItemProperties`, `IOPCItemIO` (DA 3.0 direct read/write), `IOPCBrowseServerAddressSpace` (flat + hierarchical, with browse filters) |
-| Group object | `IOPCItemMgt` (incl. SetDatatypes / CreateEnumerator), `IOPCGroupStateMgt` (incl. CloneGroup), `IOPCPublicGroupStateMgt` (GetState / MoveToPublic), `IOPCGroupStateMgt2` (SetKeepAlive / GetKeepAlive), `IOPCSyncIO`, `IOPCSyncIO2` (ReadMaxAge / WriteVQT), `IOPCAsyncIO2` (Read / Write / Refresh2 / Cancel2 / SetEnable / GetEnable), `IConnectionPointContainer` (IOPCDataCallback, incl. EnumConnectionPoints) |
+| Group object | `IOPCItemMgt` (incl. SetDatatypes / CreateEnumerator), `IOPCGroupStateMgt` (incl. CloneGroup), `IOPCPublicGroupStateMgt` (GetState / MoveToPublic), `IOPCGroupStateMgt2` (SetKeepAlive / GetKeepAlive), `IOPCSyncIO`, `IOPCSyncIO2` (ReadMaxAge / WriteVQT), `IOPCAsyncIO2` (Read / Write / Refresh2 / Cancel2 / SetEnable / GetEnable), `IOPCAsyncIO3` (ReadMaxAge / WriteVQT / RefreshMaxAge), `IOPCItemDeadbandMgt` (per-item deadband), `IConnectionPointContainer` (IOPCDataCallback, incl. EnumConnectionPoints) |
 | Infrastructure | `IClassFactory` (LockServer → CoAddRef/ReleaseServerProcess), `IEnumString`, `IEnumConnectionPoints`, `IEnumOPCItemAttributes`, `IConnectionPoint` |
 
-Still `E_NOTIMPL`: `IOPCBrowse`, `IOPCAsyncIO`, `IOPCAsyncIO3`, `IOPCItemDeadbandMgt`,
-`IOPCItemSamplingMgt`, `IDataObject`, and `IClassFactory` aggregation. All sub-methods of the
-implemented interfaces are done.
+Still `E_NOTIMPL`: `IOPCBrowse`, `IOPCAsyncIO`, `IOPCItemSamplingMgt`, `IDataObject`, and
+`IClassFactory` aggregation. All sub-methods of the implemented interfaces are done.
 
 ## Behaviour notes
 
@@ -31,6 +30,8 @@ implemented interfaces are done.
   effect immediately. `AddGroup` revises requests below 100 ms up to the server minimum.
 - **Enable switch**: `IOPCAsyncIO2::SetEnable(FALSE)` pauses periodic pushes and async
   read/write callbacks; `Refresh2` returns `E_FAIL` while disabled.
+- **Per-item deadband**: `IOPCItemDeadbandMgt` overrides the group percentage for individual
+  items; the scheduler applies it when deciding whether to push.
 - **Browse filters**: `IOPCBrowseServerAddressSpace::BrowseOPCItemIDs` honours
   `szFilterCriteria` (case-insensitive substring), `vtDataTypeFilter` and
   `dwAccessRightsFilter`.

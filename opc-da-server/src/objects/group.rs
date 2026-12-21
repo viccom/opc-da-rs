@@ -17,6 +17,9 @@
 //! `IOPCSyncIO2`：`ReadMaxAge`（3 并行数组 + errors）与 `WriteVQT`（值 + 可选
 //! quality/timestamp，经 `DataSource::write_vqt`）。
 //! `IOPCAsyncIO2`：`Read` / `Write` / `Refresh2` / `Cancel2` / `SetEnable` / `GetEnable`。
+//! `IOPCAsyncIO3`：`ReadMaxAge` / `WriteVQT` / `RefreshMaxAge`（无缓存数据源下等价
+//! AsyncIO2 的对应方法）。
+//! `IOPCItemDeadbandMgt`：per-item deadband（覆盖 group 百分比，调度器推送过滤时生效）。
 //!
 //! 组级 `active=false` 或 `SetEnable(FALSE)` 时调度器不推送、`Refresh2` 返回 `E_FAIL`
 //!（OPC DA 规范：非活动组 / 回调关闭时不产生 data-change 回调）。
@@ -41,11 +44,12 @@ use windows::core::{
 };
 
 use opc_da_client::bindings::da::{
-    IEnumOPCItemAttributes, IOPCAsyncIO2, IOPCAsyncIO2_Impl, IOPCDataCallback, IOPCGroupStateMgt,
-    IOPCGroupStateMgt_Impl, IOPCGroupStateMgt2, IOPCGroupStateMgt2_Impl, IOPCItemMgt,
+    IEnumOPCItemAttributes, IOPCAsyncIO2, IOPCAsyncIO2_Impl, IOPCAsyncIO3, IOPCAsyncIO3_Impl,
+    IOPCDataCallback, IOPCGroupStateMgt, IOPCGroupStateMgt_Impl, IOPCGroupStateMgt2,
+    IOPCGroupStateMgt2_Impl, IOPCItemDeadbandMgt, IOPCItemDeadbandMgt_Impl, IOPCItemMgt,
     IOPCItemMgt_Impl, IOPCPublicGroupStateMgt, IOPCPublicGroupStateMgt_Impl, IOPCSyncIO,
-    IOPCSyncIO_Impl, IOPCSyncIO2, IOPCSyncIO2_Impl, OPC_QUALITY_BAD, tagOPCDATASOURCE,
-    tagOPCITEMDEF, tagOPCITEMRESULT, tagOPCITEMSTATE, tagOPCITEMVQT,
+    IOPCSyncIO_Impl, IOPCSyncIO2, IOPCSyncIO2_Impl, OPC_DS_DEVICE, OPC_QUALITY_BAD,
+    tagOPCDATASOURCE, tagOPCITEMDEF, tagOPCITEMRESULT, tagOPCITEMSTATE, tagOPCITEMVQT,
 };
 
 use crate::data_source::DataSource;
@@ -117,6 +121,9 @@ pub struct ItemEntry {
     data_type: VARENUM,
     /// 上次推送状态（deadband 用，P1）。`None` = 未推过（首次必推）。
     pub last_pushed: Option<crate::data_source::PushState>,
+    /// per-item deadband 百分比（`IOPCItemDeadbandMgt`）。`None` = 沿用 group 的
+    /// `percent_deadband`；`Some` 时覆盖之（调度器推送过滤用）。
+    pub deadband: Option<f32>,
 }
 
 /// Group 的可变状态（item 注册表 + handle 分配器 + group state）。`Mutex` 守护，跨 COM 调用线程。
@@ -190,14 +197,15 @@ static NEXT_SCHED_KEY: AtomicU32 = AtomicU32::new(1);
 /// `ServerObj` 从 1 起的 handle 序列）。
 static NEXT_CLONE_HANDLE: AtomicU32 = AtomicU32::new(0x8000_0000);
 
-/// `CloneGroup` 的 item 快照：`(item_id, h_client, active, canonical 类型, 上次推送状态)`。
-type ClonedItem = (
-    Arc<str>,
-    u32,
-    bool,
-    VARENUM,
-    Option<crate::data_source::PushState>,
-);
+/// `CloneGroup` 的 item 快照（含 per-item deadband）。
+struct ClonedItem {
+    item_id: Arc<str>,
+    h_client: u32,
+    active: bool,
+    data_type: VARENUM,
+    last_pushed: Option<crate::data_source::PushState>,
+    deadband: Option<f32>,
+}
 
 /// OPC DA Group COM 对象。
 ///
@@ -210,7 +218,9 @@ type ClonedItem = (
     IOPCPublicGroupStateMgt,
     IOPCSyncIO,
     IOPCSyncIO2,
+    IOPCItemDeadbandMgt,
     IOPCAsyncIO2,
+    IOPCAsyncIO3,
     IConnectionPointContainer
 )]
 pub struct GroupObj {
@@ -312,6 +322,48 @@ impl GroupObj {
     /// 本 group 的进程内唯一键（public group 注册表主键；`ServerObj::AddGroup` 登记用）。
     pub(crate) fn sched_key(&self) -> u32 {
         self.sched_key
+    }
+
+    /// 异步写公共尾部（`IOPCAsyncIO2::Write` 与 `IOPCAsyncIO3::WriteVQT` 共用）。
+    ///
+    /// 写本身已由调用方同步完成（内存数据源写很快）；这里只负责：`ppErrors` 全填
+    /// `E_PENDING`、分配 cancel id、登记待回调事务、起投递线程。`Cancel2` 可抢走事务从而
+    /// 抑制 `OnWriteComplete`。
+    fn finish_async_write(
+        &self,
+        hclients: Vec<u32>,
+        errors: Vec<HRESULT>,
+        dwtransactionid: u32,
+        pdwcancelid: *mut u32,
+        pperrors: *mut *mut HRESULT,
+    ) {
+        for i in 0..hclients.len() {
+            // SAFETY: pperrors 含 hclients.len() 个槽（调用方按 COM 契约分配）；异步语义：
+            // 完成结果随后经回调送达。
+            unsafe {
+                *(*pperrors).add(i) = E_PENDING;
+            }
+        }
+        let cancel_id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: pdwcancelid 非空（调用方保证）。
+        unsafe { *pdwcancelid = cancel_id };
+        locked(&self.pending_writes).insert(
+            dwtransactionid,
+            PendingWrite {
+                cancel_id,
+                hclients,
+                errors,
+            },
+        );
+        let h_group = locked(&self.inner).h_client_group;
+        async_write_complete_worker(
+            Arc::clone(&self.data_sinks),
+            Arc::clone(&self.pending_writes),
+            Arc::clone(&self.inner),
+            h_group,
+            dwtransactionid,
+            cancel_id,
+        );
     }
 }
 
@@ -466,6 +518,7 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
                             active: def.bActive.as_bool(),
                             data_type: meta.data_type,
                             last_pushed: None,
+                            deadband: None,
                         },
                     );
                     // SAFETY: ppaddresults 由 prealloc 的 CoTaskMemAlloc 分配（未初始化裸内存）；i < n。
@@ -1054,14 +1107,13 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
             inner
                 .items
                 .values()
-                .map(|e| {
-                    (
-                        Arc::clone(&e.item_id),
-                        e.h_client,
-                        e.active,
-                        e.data_type,
-                        e.last_pushed,
-                    )
+                .map(|e| ClonedItem {
+                    item_id: Arc::clone(&e.item_id),
+                    h_client: e.h_client,
+                    active: e.active,
+                    data_type: e.data_type,
+                    last_pushed: e.last_pushed,
+                    deadband: e.deadband,
                 })
                 .collect()
         };
@@ -1079,16 +1131,17 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
         );
         {
             let mut inner = locked(&cloned.inner);
-            for (item_id, h_client_item, active_item, data_type, last_pushed) in items {
+            for item in items {
                 let h = inner.alloc_handle();
                 inner.items.insert(
                     h,
                     ItemEntry {
-                        item_id,
-                        h_client: h_client_item,
-                        active: active_item,
-                        data_type,
-                        last_pushed,
+                        item_id: item.item_id,
+                        h_client: item.h_client,
+                        active: item.active,
+                        data_type: item.data_type,
+                        last_pushed: item.last_pushed,
+                        deadband: item.deadband,
                     },
                 );
             }
@@ -1605,31 +1658,8 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
             };
             hclients.push(h_client);
             errors.push(hr);
-            // SAFETY: pperrors 含 n 个槽；i < n。异步语义：完成结果随后经回调送达。
-            unsafe {
-                *(*pperrors).add(i) = E_PENDING;
-            }
         }
-        let cancel_id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: pdwcancelid 已于上面判非空。
-        unsafe { *pdwcancelid = cancel_id };
-        locked(&self.pending_writes).insert(
-            dwtransactionid,
-            PendingWrite {
-                cancel_id,
-                hclients,
-                errors,
-            },
-        );
-        let h_group = locked(&self.inner).h_client_group;
-        async_write_complete_worker(
-            Arc::clone(&self.data_sinks),
-            Arc::clone(&self.pending_writes),
-            Arc::clone(&self.inner),
-            h_group,
-            dwtransactionid,
-            cancel_id,
-        );
+        self.finish_async_write(hclients, errors, dwtransactionid, pdwcancelid, pperrors);
         Ok(())
     }
 
@@ -1720,6 +1750,240 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
 
     fn GetEnable(&self) -> Result<BOOL> {
         Ok(BOOL::from(locked(&self.inner).is_enabled()))
+    }
+}
+
+impl IOPCItemDeadbandMgt_Impl for GroupObj_Impl {
+    /// `SetItemDeadband`：设置 per-item deadband 百分比（覆盖 group 级 `percent_deadband`）。
+    ///
+    /// 百分比钳到 `[0, 100]`（规范外的值按端点处理，不报错）；未知 handle 返回
+    /// `E_INVALIDARG`。生效点是调度器的推送过滤（见 `scheduler::push_one`）。
+    fn SetItemDeadband(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        ppercentdeadband: *const f32,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && ppercentdeadband.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        tracing::debug!(method = "SetItemDeadband", count = n);
+        let mut inner = locked(&self.inner);
+        for i in 0..n {
+            // SAFETY: phserver / ppercentdeadband 各含 dwcount 项（n>0 时已判非 null）；i < n。
+            let (h, pct) = unsafe { (*phserver.add(i), *ppercentdeadband.add(i)) };
+            let hr = match inner.items.get_mut(&h) {
+                Some(entry) => {
+                    entry.deadband = Some(pct.clamp(0.0, 100.0));
+                    S_OK
+                }
+                None => E_INVALIDARG,
+            };
+            // SAFETY: pperrors 含 n 个槽；i < n。
+            unsafe {
+                *(*pperrors).add(i) = hr;
+            }
+        }
+        drop(inner);
+        Ok(())
+    }
+
+    /// `GetItemDeadband`：读 per-item deadband；未单独设置时返回 group 级百分比。
+    fn GetItemDeadband(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        pppercentdeadband: *mut *mut f32,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        // 失败/空操作路径也写 null out，防 client 读未初始化指针。
+        if dwcount == 0 {
+            // SAFETY: 调用方 out 指针（可能 null）。
+            unsafe {
+                if !pppercentdeadband.is_null() {
+                    *pppercentdeadband = core::ptr::null_mut();
+                }
+                if !pperrors.is_null() {
+                    *pperrors = core::ptr::null_mut();
+                }
+            }
+            return Ok(());
+        }
+        if phserver.is_null() || pppercentdeadband.is_null() || pperrors.is_null() {
+            // SAFETY: 同上（仅写非 null 的那些）。
+            unsafe {
+                if !pppercentdeadband.is_null() {
+                    *pppercentdeadband = core::ptr::null_mut();
+                }
+                if !pperrors.is_null() {
+                    *pperrors = core::ptr::null_mut();
+                }
+            }
+            return Err(Error::from(E_POINTER));
+        }
+        let n = dwcount as usize;
+        // SAFETY: 两段 checked_mul 分配；任一失败释放已分配部分（CoTaskMemFree 容忍 null）。
+        unsafe {
+            let pct_ptr =
+                CoTaskMemAlloc(size_of::<f32>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<f32>();
+            let err_ptr = CoTaskMemAlloc(size_of::<HRESULT>().checked_mul(n).ok_or(E_OUTOFMEMORY)?)
+                .cast::<HRESULT>();
+            if pct_ptr.is_null() || err_ptr.is_null() {
+                CoTaskMemFree(Some(pct_ptr.cast()));
+                CoTaskMemFree(Some(err_ptr.cast()));
+                return Err(Error::from(E_OUTOFMEMORY));
+            }
+            *pppercentdeadband = pct_ptr;
+            *pperrors = err_ptr;
+        }
+        let inner = locked(&self.inner);
+        let group_pct = inner.percent_deadband;
+        for i in 0..n {
+            // SAFETY: phserver 含 dwcount 项；out 数组各 n 个槽；i < n。
+            let h = unsafe { *phserver.add(i) };
+            // SAFETY: 同上。
+            unsafe {
+                match inner.items.get(&h) {
+                    Some(entry) => {
+                        *(*pppercentdeadband).add(i) = entry.deadband.unwrap_or(group_pct);
+                        *(*pperrors).add(i) = S_OK;
+                    }
+                    None => {
+                        *(*pppercentdeadband).add(i) = group_pct;
+                        *(*pperrors).add(i) = E_INVALIDARG;
+                    }
+                }
+            }
+        }
+        drop(inner);
+        Ok(())
+    }
+
+    /// `ClearItemDeadband`：撤销 per-item deadband，回落 group 级百分比。
+    fn ClearItemDeadband(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        tracing::debug!(method = "ClearItemDeadband", count = n);
+        let mut inner = locked(&self.inner);
+        for i in 0..n {
+            // SAFETY: phserver 含 dwcount 项；i < n。
+            let h = unsafe { *phserver.add(i) };
+            let hr = match inner.items.get_mut(&h) {
+                Some(entry) => {
+                    entry.deadband = None;
+                    S_OK
+                }
+                None => E_INVALIDARG,
+            };
+            // SAFETY: pperrors 含 n 个槽；i < n。
+            unsafe {
+                *(*pperrors).add(i) = hr;
+            }
+        }
+        drop(inner);
+        Ok(())
+    }
+}
+
+impl IOPCAsyncIO3_Impl for GroupObj_Impl {
+    /// `ReadMaxAge`（DA 3.0）：异步读 + 每项最大年龄。
+    ///
+    /// 数据源无缓存（读取即生成当前值，age≈0 ≤ 任意 maxAge），语义与 `AsyncIO2::Read`
+    /// 完全一致，故直接复用。
+    fn ReadMaxAge(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        _pdwmaxage: *const u32,
+        dwtransactionid: u32,
+        pdwcancelid: *mut u32,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        IOPCAsyncIO2_Impl::Read(
+            self,
+            dwcount,
+            phserver,
+            dwtransactionid,
+            pdwcancelid,
+            pperrors,
+        )
+    }
+
+    /// `WriteVQT`（DA 3.0）：异步写 + 每项 quality/timestamp。
+    ///
+    /// 写同步完成后走与 `AsyncIO2::Write` 相同的回调投递路径（`finish_async_write`）。
+    fn WriteVQT(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        pitemvqt: *const tagOPCITEMVQT,
+        dwtransactionid: u32,
+        pdwcancelid: *mut u32,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && pitemvqt.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        tracing::debug!(
+            method = "AsyncIO3::WriteVQT",
+            count = n,
+            trans_id = dwtransactionid
+        );
+        if n == 0 {
+            if !pdwcancelid.is_null() {
+                // SAFETY: 调用方 out 指针（已判非 null）。
+                unsafe { *pdwcancelid = 0 };
+            }
+            return Ok(());
+        }
+        if pdwcancelid.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        let lookups: Vec<(u32, Option<Arc<str>>)> = {
+            let inner = locked(&self.inner);
+            (0..n)
+                .map(|i| {
+                    // SAFETY: phserver 含 dwcount 项；i < n。
+                    let h = unsafe { *phserver.add(i) };
+                    let entry = inner.items.get(&h);
+                    (
+                        entry.map_or(0, |e| e.h_client),
+                        entry.map(|e| Arc::clone(&e.item_id)),
+                    )
+                })
+                .collect()
+        };
+        let mut hclients = Vec::with_capacity(n);
+        let mut errors = Vec::with_capacity(n);
+        for (i, (h_client, maybe_id)) in lookups.into_iter().enumerate() {
+            let hr = match maybe_id {
+                Some(item_id) => {
+                    // SAFETY: pitemvqt 含 dwcount 项（上面已判非 null）；i < n。
+                    let vqt = unsafe { &*pitemvqt.add(i) };
+                    let quality = vqt.bQualitySpecified.as_bool().then_some(vqt.wQuality);
+                    let timestamp = vqt.bTimeStampSpecified.as_bool().then_some(vqt.ftTimeStamp);
+                    self.data_source
+                        .write_vqt(&item_id, &vqt.vDataValue, quality, timestamp)
+                }
+                None => E_INVALIDARG,
+            };
+            hclients.push(h_client);
+            errors.push(hr);
+        }
+        self.finish_async_write(hclients, errors, dwtransactionid, pdwcancelid, pperrors);
+        Ok(())
+    }
+
+    /// `RefreshMaxAge`（DA 3.0）：带最大年龄的全量刷新；无缓存的数据源下等价 `Refresh2`。
+    fn RefreshMaxAge(&self, _dwmaxage: u32, dwtransactionid: u32) -> Result<u32> {
+        IOPCAsyncIO2_Impl::Refresh2(self, OPC_DS_DEVICE, dwtransactionid)
     }
 }
 
@@ -2373,6 +2637,7 @@ mod tests {
                 active: true,
                 data_type: VT_I4,
                 last_pushed: None,
+                deadband: None,
             },
         );
         inner.items.insert(
@@ -2383,6 +2648,7 @@ mod tests {
                 active: false,
                 data_type: VT_R8,
                 last_pushed: None,
+                deadband: None,
             },
         );
         let (h_group, frames) = inner.snapshot_active_for_publish();
@@ -3297,5 +3563,148 @@ mod tests {
         assert!(hr.is_ok(), "Next 应成功");
         assert_eq!(fetched, 1, "group 只有 1 个连接点");
         assert!(buf[0].is_some(), "应返回有效连接点");
+    }
+
+    // ── IOPCItemDeadbandMgt / IOPCAsyncIO3 ────────────────────────────────
+
+    /// `IOPCItemDeadbandMgt`：设置 / 读取 / 清除 per-item deadband；未设置时回退 group 值。
+    #[test]
+    fn item_deadband_set_get_clear() {
+        let g = new_group();
+        let h1 = add_item_raw(&g, "Random.Int4", 1);
+        let h2 = add_item_raw(&g, "Random.Real8", 2);
+        let db: IOPCItemDeadbandMgt = g.cast().expect("QI IOPCItemDeadbandMgt");
+
+        // 设 h1 = 12.5%。
+        let pcts = [12.5f32];
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: db 同进程；数组/out 指针有效。
+        unsafe {
+            db.SetItemDeadband(1, [h1].as_ptr(), pcts.as_ptr(), &raw mut errs)
+                .expect("SetItemDeadband");
+            assert_eq!(*errs, S_OK);
+            CoTaskMemFree(Some(errs.cast()));
+        }
+
+        // 读 [h1, h2]：h1=12.5，h2 回退 group 值（new_group 的 percent_deadband = 0.0）。
+        let handles = [h1, h2];
+        let mut got: *mut f32 = core::ptr::null_mut();
+        let mut errs2: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上；out 数组由 GetItemDeadband 分配。
+        unsafe {
+            db.GetItemDeadband(2, handles.as_ptr(), &raw mut got, &raw mut errs2)
+                .expect("GetItemDeadband");
+            assert_eq!(*errs2.add(0), S_OK);
+            assert_eq!(*errs2.add(1), S_OK);
+            assert!((*got.add(0) - 12.5).abs() < f32::EPSILON, "h1 应为 12.5%");
+            assert!((*got.add(1) - 0.0).abs() < f32::EPSILON, "h2 回退 group 值");
+            CoTaskMemFree(Some(got.cast()));
+            CoTaskMemFree(Some(errs2.cast()));
+        }
+
+        // 未知 handle → E_INVALIDARG。
+        let mut errs3: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            db.SetItemDeadband(1, [9999u32].as_ptr(), pcts.as_ptr(), &raw mut errs3)
+                .expect("SetItemDeadband unknown");
+            assert_eq!(*errs3, E_INVALIDARG);
+            CoTaskMemFree(Some(errs3.cast()));
+        }
+
+        // 清除后再读：回退 group 值。
+        let mut errs4: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            db.ClearItemDeadband(1, [h1].as_ptr(), &raw mut errs4)
+                .expect("ClearItemDeadband");
+            assert_eq!(*errs4, S_OK);
+            CoTaskMemFree(Some(errs4.cast()));
+        }
+        let mut got2: *mut f32 = core::ptr::null_mut();
+        let mut errs5: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            db.GetItemDeadband(1, [h1].as_ptr(), &raw mut got2, &raw mut errs5)
+                .expect("GetItemDeadband after clear");
+            assert!((*got2 - 0.0).abs() < f32::EPSILON, "清除后应回退 group 值");
+            CoTaskMemFree(Some(got2.cast()));
+            CoTaskMemFree(Some(errs5.cast()));
+        }
+    }
+
+    /// `IOPCAsyncIO3::WriteVQT`：写同步完成、`ppErrors` 全 `E_PENDING`、值已落库。
+    #[test]
+    fn async_io3_write_vqt_writes_value() {
+        let g = new_group();
+        let h = add_item_raw(&g, "Bucket Brigade.Int4", 3);
+        let aio3: IOPCAsyncIO3 = g.cast().expect("QI IOPCAsyncIO3");
+        let mut value = VARIANT::default();
+        // SAFETY: 构造 VT_I4 标量 VARIANT（无堆资源）。
+        unsafe {
+            (*value.Anonymous.Anonymous).vt = VT_I4;
+            (*value.Anonymous.Anonymous).Anonymous.lVal = 88;
+        }
+        let vqt = [tagOPCITEMVQT {
+            vDataValue: value,
+            bQualitySpecified: BOOL::from(false),
+            wQuality: 0,
+            wReserved: 0,
+            bTimeStampSpecified: BOOL::from(false),
+            dwReserved: 0,
+            ftTimeStamp: FILETIME::default(),
+        }];
+        let handles = [h];
+        let mut cancel_id = 0u32;
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: aio3 同进程；数组/out 指针有效。
+        unsafe {
+            aio3.WriteVQT(
+                1,
+                handles.as_ptr(),
+                vqt.as_ptr(),
+                555,
+                &raw mut cancel_id,
+                &raw mut errs,
+            )
+            .expect("AsyncIO3::WriteVQT");
+            assert_ne!(cancel_id, 0, "cancel id 应非 0");
+            assert_eq!(*errs, E_PENDING, "异步写 ppErrors 应为 E_PENDING");
+            CoTaskMemFree(Some(errs.cast()));
+        }
+        // 值已写入：同步回读 88。
+        let sync: IOPCSyncIO = g.cast().expect("QI IOPCSyncIO");
+        let mut states: *mut tagOPCITEMSTATE = core::ptr::null_mut();
+        let mut rerrs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: sync 同进程；states/rerrs 由 Read 写入。
+        unsafe {
+            sync.Read(
+                OPC_DS_DEVICE,
+                1,
+                handles.as_ptr(),
+                &raw mut states,
+                &raw mut rerrs,
+            )
+            .expect("Read");
+            let s = &*states;
+            assert_eq!(
+                (*s.vDataValue.Anonymous.Anonymous).Anonymous.lVal,
+                88,
+                "WriteVQT 的值应已落库"
+            );
+            CoTaskMemFree(Some(states.cast()));
+            CoTaskMemFree(Some(rerrs.cast()));
+        }
+    }
+
+    /// `IOPCAsyncIO3::RefreshMaxAge`：等价 `Refresh2`，返回非 0 cancel id。
+    #[test]
+    fn async_io3_refresh_max_age_returns_cancel_id() {
+        let g = new_group();
+        let _h = add_item_raw(&g, "Random.Int4", 1);
+        let aio3: IOPCAsyncIO3 = g.cast().expect("QI IOPCAsyncIO3");
+        // SAFETY: aio3 同进程；参数为标量。
+        let cancel_id = unsafe { aio3.RefreshMaxAge(500, 777) }.expect("RefreshMaxAge");
+        assert_ne!(cancel_id, 0, "应返回非 0 cancel id");
     }
 }
