@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG, FILETIME, S_OK};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG, FILETIME, S_OK, VARIANT_BOOL};
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_BOOL, VT_I2, VT_I4, VT_R8};
 use windows::core::HRESULT;
 
@@ -386,7 +386,7 @@ fn item_id_hash(id: &str) -> u64 {
 // client 禁止"，server 侧自实现，不暴露 client internals）。
 
 /// 构造 `VT_I4` VARIANT。
-pub(crate) fn variant_i4(value: i32) -> VARIANT {
+pub fn variant_i4(value: i32) -> VARIANT {
     let mut var = VARIANT::default();
     // SAFETY: 设 vt 判别 + 对应 union 字段 lVal。var 按值返回，无并发/别名。
     unsafe {
@@ -397,7 +397,7 @@ pub(crate) fn variant_i4(value: i32) -> VARIANT {
 }
 
 /// 构造 `VT_R8` VARIANT。
-pub(crate) fn variant_r8(value: f64) -> VARIANT {
+pub fn variant_r8(value: f64) -> VARIANT {
     let mut var = VARIANT::default();
     // SAFETY: 同 `variant_i4`；dblVal 为 f64 union 字段。
     unsafe {
@@ -408,7 +408,7 @@ pub(crate) fn variant_r8(value: f64) -> VARIANT {
 }
 
 /// 构造 `VT_I2` VARIANT（property DATATYPE/QUALITY 用）。
-pub(crate) fn variant_i2(value: i16) -> VARIANT {
+pub fn variant_i2(value: i16) -> VARIANT {
     let mut var = VARIANT::default();
     // SAFETY: 同 `variant_i4`；iVal 为 i16 union 字段。
     unsafe {
@@ -418,8 +418,19 @@ pub(crate) fn variant_i2(value: i16) -> VARIANT {
     var
 }
 
+/// 构造 `VT_BOOL` VARIANT（`VARIANT_BOOL`：`true`/`false`）。
+pub fn variant_bool(value: bool) -> VARIANT {
+    let mut var = VARIANT::default();
+    // SAFETY: 设 vt 判别 + 对应 union 字段 boolVal。var 按值返回，无并发/别名。
+    unsafe {
+        (*var.Anonymous.Anonymous).vt = VT_BOOL;
+        (*var.Anonymous.Anonymous).Anonymous.boolVal = VARIANT_BOOL::from(value);
+    }
+    var
+}
+
 /// 解析 `VT_I4` VARIANT → `i32`；类型不符返回 `None`。
-fn variant_as_i4(value: &VARIANT) -> Option<i32> {
+pub fn variant_as_i4(value: &VARIANT) -> Option<i32> {
     // SAFETY: 只读 vt 判别 + lVal 字段；value 由调用方保证有效（COM 传入或自构造）。
     unsafe {
         if (*value.Anonymous.Anonymous).vt == VT_I4 {
@@ -563,7 +574,7 @@ fn square_wave(elapsed: Duration) -> f64 {
 /// 当前 UTC 时间转 Windows `FILETIME`（1601-01-01 起的 100ns 计数）。
 ///
 /// 用 `std::time::SystemTime` 手工转换，避免引入 `Win32_System_Time` feature。
-pub(crate) fn now_filetime() -> FILETIME {
+pub fn now_filetime() -> FILETIME {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();

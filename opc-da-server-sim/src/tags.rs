@@ -3,17 +3,14 @@
 use std::sync::Arc;
 
 use opc_da_server::data_source::NsNode;
+use windows::Win32::System::Variant::{VARENUM, VT_BOOL, VT_I4, VT_R8};
 
 use crate::waveform::TagKind;
 
 /// 单个 tag 类型的定义。
-///
-/// `dtype`/`kind`/`writable`/`range` 在本 task 内仅声明未读——Task 4（`data_source.rs`）的
-/// `read`/`item_meta` 分流时消费。在此之前 dead-code 检查会误报，故显式 allow。
-#[allow(dead_code)]
 pub struct TagType {
     pub prefix: &'static str,
-    pub dtype: u16, // VARENUM（VT_I4=3 / VT_R8=5 / VT_BOOL=11）
+    pub dtype: VARENUM,
     pub kind: TagKind,
     pub writable: bool,
     pub range: Option<(f64, f64)>,
@@ -21,27 +18,26 @@ pub struct TagType {
 }
 
 /// 8 个展开类型 + 1 单例。
-#[allow(dead_code)]
 pub static TYPES: &[TagType] = &[
     TagType {
         prefix: "Random.Int4",
-        dtype: 3,
-        kind: TagKind::Random,
+        dtype: VT_I4,
+        kind: TagKind::RandomInt4,
         writable: false,
         range: Some((0.0, 100.0)),
         singleton: false,
     },
     TagType {
         prefix: "Random.Real8",
-        dtype: 5,
-        kind: TagKind::Random,
+        dtype: VT_R8,
+        kind: TagKind::RandomReal8,
         writable: false,
         range: Some((0.0, 100.0)),
         singleton: false,
     },
     TagType {
         prefix: "Square.Real8",
-        dtype: 5,
+        dtype: VT_R8,
         kind: TagKind::Square,
         writable: false,
         range: Some((0.0, 100.0)),
@@ -49,7 +45,7 @@ pub static TYPES: &[TagType] = &[
     },
     TagType {
         prefix: "Sawtooth.Real8",
-        dtype: 5,
+        dtype: VT_R8,
         kind: TagKind::Sawtooth,
         writable: false,
         range: Some((0.0, 100.0)),
@@ -57,7 +53,7 @@ pub static TYPES: &[TagType] = &[
     },
     TagType {
         prefix: "Triangle.Real8",
-        dtype: 5,
+        dtype: VT_R8,
         kind: TagKind::Triangle,
         writable: false,
         range: Some((0.0, 100.0)),
@@ -65,7 +61,7 @@ pub static TYPES: &[TagType] = &[
     },
     TagType {
         prefix: "BucketBrigade.Int4",
-        dtype: 3,
+        dtype: VT_I4,
         kind: TagKind::Counter,
         writable: true,
         range: Some((0.0, 100.0)),
@@ -73,7 +69,7 @@ pub static TYPES: &[TagType] = &[
     },
     TagType {
         prefix: "WriteTag.Int4",
-        dtype: 3,
+        dtype: VT_I4,
         kind: TagKind::Register,
         writable: true,
         range: None,
@@ -81,7 +77,7 @@ pub static TYPES: &[TagType] = &[
     },
     TagType {
         prefix: "AltBool.Bool",
-        dtype: 11,
+        dtype: VT_BOOL,
         kind: TagKind::AltBool,
         writable: false,
         range: None,
@@ -89,7 +85,7 @@ pub static TYPES: &[TagType] = &[
     },
     TagType {
         prefix: "_System.Time",
-        dtype: 5,
+        dtype: VT_R8,
         kind: TagKind::SysTime,
         writable: false,
         range: None,
@@ -98,7 +94,6 @@ pub static TYPES: &[TagType] = &[
 ];
 
 /// 展开所有 item_id：非 singleton 类型生成 count 个 `{prefix}.{i}`，singleton 加 prefix 本身。
-#[allow(dead_code)]
 pub fn expand_ids(count: usize) -> Vec<String> {
     let mut ids = Vec::new();
     for t in TYPES {
@@ -113,8 +108,16 @@ pub fn expand_ids(count: usize) -> Vec<String> {
     ids
 }
 
+/// `count` 对应的 tag 总数（非 singleton 类型 × count + singleton 数）。
+#[must_use]
+pub fn total_tags(count: usize) -> usize {
+    TYPES
+        .iter()
+        .map(|t| if t.singleton { 1 } else { count })
+        .sum()
+}
+
 /// 按 '.' 分割 ids，Trie 式合并公共前缀为 hierarchical `NsNode` 树（root 为空名 Branch）。
-#[allow(dead_code)]
 pub fn build_namespace_tree(ids: &[String]) -> NsNode {
     let mut root = NsNode::Branch {
         name: Arc::from(""),
@@ -127,7 +130,6 @@ pub fn build_namespace_tree(ids: &[String]) -> NsNode {
     root
 }
 
-#[allow(dead_code)]
 fn insert_path(node: &mut NsNode, parts: &[&str], full_id: &str) {
     let children = match node {
         NsNode::Branch { children, .. } => children,
@@ -165,6 +167,7 @@ mod tests {
     fn expand_default_count() {
         let ids = expand_ids(100);
         assert_eq!(ids.len(), 8 * 100 + 1, "默认 801 tag");
+        assert_eq!(total_tags(100), ids.len(), "total_tags 与展开一致");
         assert!(ids.contains(&"_System.Time".to_string()), "含单例");
         assert!(ids.contains(&"Random.Int4.0".to_string()));
         assert!(ids.contains(&"Random.Int4.99".to_string()));
@@ -178,6 +181,7 @@ mod tests {
     fn expand_small_count() {
         let ids = expand_ids(2);
         assert_eq!(ids.len(), 8 * 2 + 1, "17 tag");
+        assert_eq!(total_tags(2), ids.len());
         assert!(ids.contains(&"BucketBrigade.Int4.1".to_string()));
     }
 

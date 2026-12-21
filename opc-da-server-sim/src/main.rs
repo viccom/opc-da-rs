@@ -4,9 +4,14 @@
 //! - `/RegServer`   写 HKCR 注册项（需管理员），注册后退出。
 //! - `/UnregServer` 清注册项（幂等）。
 //! - 无参          启动服务循环。tag 数量优先读 exe 同目录 `opc-da-server-sim.ini`
-//!   的 `count = <N>` 行；文件缺失时 fallback env `OPC_DA_SIM_COUNT`；再 fallback 默认 100。
+//!   的 `count = <N>` 行；文件缺失/非法时 fallback env `OPC_DA_SIM_COUNT`；再 fallback 默认 100。
 //!
-//! Windows-only（依赖 opc-da-server 的 COM 实现）。非 Windows 由库 compile_error! 拒编译。
+//! Windows-only（依赖 opc-da-server 的 COM 实现）。
+
+#[cfg(not(windows))]
+compile_error!(
+    "opc-da-server-sim requires Windows (OPC DA COM/DCOM). It cannot be built on non-Windows targets."
+);
 
 #[cfg(windows)]
 mod data_source;
@@ -17,55 +22,83 @@ mod tags;
 #[cfg(windows)]
 mod waveform;
 
+/// 日志文件保留份数（每日一份，最多保留最近 N 天）。
+const MAX_LOG_FILES: usize = 7;
+
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {
-    init_tracing();
     let args: Vec<String> = std::env::args().collect();
+    // 注册/注销不初始化日志（不需要日志、也不应在 exe 目录侧写 logs/）。
     if args.iter().any(|a| a.eq_ignore_ascii_case("/RegServer")) {
         return runtime::run_register();
     }
     if args.iter().any(|a| a.eq_ignore_ascii_case("/UnregServer")) {
         return runtime::run_unregister();
     }
+    init_tracing();
     runtime::run_server()
 }
 
-/// 初始化 tracing：**stderr + 文件**双写，`DEBUG` 级。
+/// 初始化 tracing：**stderr + 文件**双写（默认 `DEBUG`，`RUST_LOG` 可覆盖）。
 ///
-/// - **文件**：`<exe 同目录>/logs/opc-da-server-sim.log.YYYY-MM-DD`（每日滚动）。SCM 按
-///   `LocalServer32` 拉起 server 时 cwd 是 system32（不可写），日志必须用 `current_exe()`
-///   相对路径（与 ini 配置文件同策略）；被 OPC client 拽起时无控制台，文件是唯一日志出口。
-/// - **stderr**：手动启动（终端跑 exe）时可见。
-///
-/// 级别：`DEBUG`（用户要求——诊断 client 互操作问题；库 opc-da-server 的 COM 方法日志
-/// 同级别输出）。不用 `EnvFilter`——SCM 启动不继承 shell env，RUST_LOG 不可靠；固定
-/// `with_max_level(DEBUG)` 最直接。`try_init` 返 Err 仅当全局 subscriber 已设（重复
-/// 初始化），`let _` 吞掉，不 panic。
+/// - **文件**：`<exe 同目录>/logs/opc-da-server-sim.log.YYYY-MM-DD`（每日滚动，保留最近
+///   [`MAX_LOG_FILES`] 份）。SCM 按 `LocalServer32` 拉起 server 时 cwd 是 system32（不可写），
+///   日志必须用 `current_exe()` 相对路径（与 ini 配置文件同策略）；被 OPC client 拽起时无控制台，
+///   文件是唯一日志出口。
+/// - **stderr**：手动启动（终端跑 exe）时可见，也是 e2e 就绪检测的通道。
+/// - **级别**：默认 `DEBUG`（诊断 client 互操作问题；库 opc-da-server 的 COM 方法日志同级别
+///   输出）；手动启动时可用 `RUST_LOG` 覆盖（SCM 不继承 shell env，故 SCM 下恒为默认）。
+/// - **不 panic**：文件 appender 用 `builder().build()` 可失败构造；失败（exe 目录只读、磁盘满、
+///   权限不足等）时打印告警并降级为仅 stderr，不影响 server 启动。
 fn init_tracing() {
-    use tracing_subscriber::Layer;
-    use tracing_subscriber::filter::LevelFilter;
+    use tracing_appender_localtime::rolling::{RollingFileAppender, Rotation};
+    use tracing_subscriber::filter::EnvFilter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let log_dir = crate::runtime::exe_dir().join("logs");
-    let file_appender =
-        tracing_appender_localtime::rolling::daily(&log_dir, "opc-da-server-sim.log");
-    let _ = tracing_subscriber::registry()
-        .with(
-            // 同步 RollingFileAppender（自身实现 MakeWriter）。不用 non_blocking——Windows
-            // 下实测 non_blocking 的 worker 线程丢失日志（缓冲不落盘）；sim 的日志量是
-            // COM 方法级（低频），同步写无性能问题。
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(file_appender)
-                .with_filter(LevelFilter::DEBUG),
-        )
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_filter(LevelFilter::DEBUG),
-        )
-        .try_init();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("debug"));
+
+    let file_appender = match crate::runtime::exe_dir() {
+        Some(dir) => {
+            let log_dir = dir.join("logs");
+            match RollingFileAppender::builder()
+                .rotation(Rotation::DAILY)
+                .filename_prefix("opc-da-server-sim.log")
+                .max_log_files(MAX_LOG_FILES)
+                .build(&log_dir)
+            {
+                Ok(appender) => Some(appender),
+                Err(e) => {
+                    eprintln!(
+                        "opc-da-server-sim: 日志文件初始化失败（{}: {e}），降级为仅 stderr",
+                        log_dir.display()
+                    );
+                    None
+                }
+            }
+        }
+        None => {
+            eprintln!("opc-da-server-sim: 无法定位 exe 目录，日志降级为仅 stderr");
+            None
+        }
+    };
+
+    if let Some(appender) = file_appender {
+        let _ = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(appender),
+            )
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(filter)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(filter)
+            .try_init();
+    }
 }
 
 #[cfg(not(windows))]

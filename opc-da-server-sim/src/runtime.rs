@@ -1,15 +1,15 @@
-//! COM 编排：CLSID/ProgID 常量 + build_registration + run（复制库 bin 模板）。
+//! COM 编排：CLSID/ProgID 常量 + build_registration + 配置解析 + run_server。
 
 use std::path::Path;
 
-use opc_da_client::bindings::da::{CATID_OPCDAServer10, CATID_OPCDAServer20, CATID_OPCDAServer30};
 use opc_da_server::class_factory::Factory;
 use opc_da_server::data_source::DataSource;
-use opc_da_server::registry::{ServerRegistration, register, unregister};
+use opc_da_server::registry::{OPC_DA_CATIDS, ServerRegistration, register, unregister};
 use windows::Win32::System::Com::IClassFactory;
-use windows::core::{GUID, Interface, Result};
+use windows::core::{GUID, Result};
 
 use crate::data_source::SimDataSource;
+use crate::tags::total_tags;
 
 /// sim 的独立 CLSID（与库 CLSID_OPC_DA_SERVER 0x9a7b_3c2d_... 不同）。
 pub const CLSID_OPC_DA_SIM: GUID = GUID::from_u128(0xb1c2_d3e4_f5a6_0718_293a_4b5c_5d6e_7f80);
@@ -17,11 +17,10 @@ const PROG_ID: &str = "opc-da-rs.Sim.1";
 const VIPROG_ID: &str = "opc-da-rs.Sim";
 const DESCRIPTION: &str = "opc-da-rs OPC DA Simulation Server";
 
-const CATIDS: [GUID; 3] = [
-    CATID_OPCDAServer10::IID,
-    CATID_OPCDAServer20::IID,
-    CATID_OPCDAServer30::IID,
-];
+/// tag count 默认值 / 合法范围。
+const DEFAULT_COUNT: usize = 100;
+const MIN_COUNT: usize = 1;
+const MAX_COUNT: usize = 100_000;
 
 fn build_registration(exe_path: &Path) -> ServerRegistration<'_> {
     ServerRegistration {
@@ -29,42 +28,97 @@ fn build_registration(exe_path: &Path) -> ServerRegistration<'_> {
         prog_id: PROG_ID,
         version_independent_prog_id: VIPROG_ID,
         exe_path,
-        catids: &CATIDS,
+        catids: &OPC_DA_CATIDS,
         app_id: CLSID_OPC_DA_SIM,
         description: DESCRIPTION,
     }
 }
 
+/// 解析 ini 文本中首条 `count = <N>` 行。
+///
+/// - key 大小写不敏感（`Count = 42` 可）；忽略 `#` / `;` 起首的注释行与行内注释；
+/// - `Ok(Some(n))` = 找到可解析值；`Ok(None)` = 无 count 行；`Err(raw)` = 有 count 但值非法。
+fn parse_ini_count(content: &str) -> std::result::Result<Option<usize>, String> {
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("count") {
+            continue;
+        }
+        let raw = value.split(['#', ';']).next().unwrap_or("").trim();
+        return raw.parse::<usize>().map(Some).map_err(|_| raw.to_string());
+    }
+    Ok(None)
+}
+
 fn read_count() -> usize {
     let parsed = read_count_from_config().or_else(read_count_from_env);
-    parsed
-        .filter(|&n| (1..=100_000).contains(&n))
-        .unwrap_or(100)
+    resolve_count(parsed)
+}
+
+/// 把解析结果收敛到 `[MIN_COUNT, MAX_COUNT]`；无值或越界回落默认并告警。
+fn resolve_count(parsed: Option<usize>) -> usize {
+    match parsed {
+        Some(n) if (MIN_COUNT..=MAX_COUNT).contains(&n) => n,
+        Some(n) => {
+            tracing::warn!(
+                count = n,
+                min = MIN_COUNT,
+                max = MAX_COUNT,
+                default = DEFAULT_COUNT,
+                "tag count 超出范围，使用默认值"
+            );
+            DEFAULT_COUNT
+        }
+        None => DEFAULT_COUNT,
+    }
 }
 
 /// exe 同目录 `opc-da-server-sim.ini`：首条 `count = <N>` 行。
 /// SCM 启动 exe 时不继承 shell env，env `OPC_DA_SIM_COUNT` 失效；exe 读自己的配置文件不受影响。
 fn read_count_from_config() -> Option<usize> {
-    let path = std::env::current_exe()
-        .ok()?
-        .with_file_name("opc-da-server-sim.ini");
-    let content = std::fs::read_to_string(&path).ok()?;
-    for line in content.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("count")
-            && let Some(num_str) = rest.trim_start().strip_prefix('=')
-            && let Ok(n) = num_str.trim().parse::<usize>()
-        {
-            return Some(n);
+    let path = match std::env::current_exe() {
+        Ok(exe) => exe.with_file_name("opc-da-server-sim.ini"),
+        Err(e) => {
+            tracing::warn!(error = %e, "无法定位 exe 路径，跳过 ini 配置");
+            return None;
+        }
+    };
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "读取 ini 失败，忽略");
+            return None;
+        }
+    };
+    match parse_ini_count(&content) {
+        Ok(found) => found,
+        Err(raw) => {
+            tracing::warn!(
+                path = %path.display(),
+                value = %raw,
+                "ini 中 count 值非法，忽略文件"
+            );
+            None
         }
     }
-    None
 }
 
 fn read_count_from_env() -> Option<usize> {
-    std::env::var("OPC_DA_SIM_COUNT")
-        .ok()
-        .and_then(|s| s.parse().ok())
+    let raw = std::env::var("OPC_DA_SIM_COUNT").ok()?;
+    match raw.trim().parse::<usize>() {
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!(value = %raw, "OPC_DA_SIM_COUNT 非法，忽略");
+            None
+        }
+    }
 }
 
 pub fn run_register() -> Result<()> {
@@ -83,13 +137,12 @@ pub fn run_unregister() -> Result<()> {
     Ok(())
 }
 
-/// exe 同目录（SCM 启动时 cwd 不可靠——system32；配置 ini / 日志目录均以 exe 相对）。
+/// exe 所在目录（SCM 启动时 cwd 不可靠——system32；配置 ini / 日志目录均以 exe 相对）。
 // 模块 `runtime` 在 main.rs 中私有声明 → `pub` 仅 crate 内可见（clippy redundant_pub_crate）。
-pub fn exe_dir() -> std::path::PathBuf {
+pub fn exe_dir() -> Option<std::path::PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
 pub fn run_server() -> Result<()> {
@@ -107,15 +160,16 @@ pub fn run_server() -> Result<()> {
             tracing::info!(
                 "opc-da-server-sim: serving (ProgID={}, {} tags, count={}, pid={}, launched_by={}, Ctrl+C 退出)",
                 PROG_ID,
-                8 * count + 1,
+                total_tags(count),
                 count,
                 std::process::id(),
                 if launched_by_scm { "SCM" } else { "manual" }
             );
-            tracing::info!(
-                "详细日志: {}\\logs\\opc-da-server-sim.log（debug 级，每日滚动）",
-                exe_dir().display()
+            let log_hint = exe_dir().map_or_else(
+                || "<exe 目录不可用>".to_string(),
+                |dir| format!("{}\\logs\\opc-da-server-sim.log", dir.display()),
             );
+            tracing::info!("详细日志: {log_hint}（debug 级，每日滚动，最多保留 7 份）");
         },
         || tracing::info!("opc-da-server-sim: shutting down (notifying clients)"),
     )?;
@@ -139,5 +193,28 @@ mod tests {
         );
         assert_eq!(reg.description, DESCRIPTION);
         assert_eq!(reg.catids.len(), 3);
+    }
+
+    #[test]
+    fn parse_ini_count_handles_comments_case_and_invalid_values() {
+        assert_eq!(parse_ini_count("count = 10000\n"), Ok(Some(10_000)));
+        assert_eq!(
+            parse_ini_count("# comment\nCount = 42 # inline\n"),
+            Ok(Some(42))
+        );
+        assert_eq!(parse_ini_count("count = 7 ; semicolon\n"), Ok(Some(7)));
+        assert_eq!(parse_ini_count("foo = 1\ncount\n"), Ok(None));
+        assert_eq!(parse_ini_count(""), Ok(None));
+        assert_eq!(parse_ini_count("count = abc\n"), Err("abc".to_string()));
+    }
+
+    #[test]
+    fn resolve_count_enforces_bounds() {
+        assert_eq!(resolve_count(Some(1)), 1);
+        assert_eq!(resolve_count(Some(100)), 100);
+        assert_eq!(resolve_count(Some(100_000)), 100_000);
+        assert_eq!(resolve_count(Some(0)), DEFAULT_COUNT);
+        assert_eq!(resolve_count(Some(100_001)), DEFAULT_COUNT);
+        assert_eq!(resolve_count(None), DEFAULT_COUNT);
     }
 }

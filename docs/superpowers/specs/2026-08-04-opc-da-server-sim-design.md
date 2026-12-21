@@ -1,7 +1,9 @@
 # opc-da-server-sim 示例 server 设计
 
 > 日期：2026-08-04　分支：`feat/opc-da-server`
-> 状态：设计定稿，待实现　真相源：本文件 + `opc-da-server/src/` + git log
+> 状态：已实现。后续演进（ini 配置、共享 `runtime::serve`、优雅退出与 `IOPCShutdown` 广播、
+> `WriteVQT` quality/timestamp 支持、日志保留策略）以 `opc-da-server-sim/README.md` 与源码为准；
+> 本文档保留初始设计决策与公式（Random 公式见 §5，已按此实现）。
 > 上游库：`opc-da-server`（`docs/superpowers/specs/2026-08-02-opc-da-server-design.md`）
 > 规模化背景：`docs/superpowers/specs/2026-08-03-opc-da-server-scale-plan.md`
 
@@ -196,15 +198,19 @@ CoResumeClassObjects()
 loop { sleep(1s) }                             // 不接 Ctrl+C handler，依赖控制台默认终止（库 LockServer no-op，见 §10）
 ```
 
-顺序与约束严格照搬 `opc-da-server/src/bin/opc-da-server.rs:83-120`。
+顺序与约束照搬 `opc-da-server/src/bin/opc-da-server.rs`；实际实现已收敛为调用库
+`opc_da_server::runtime::serve`（含优雅退出与 `IOPCShutdown` 广播），不再是复制骨架。
 
 ### 6.3 args 解析
 
-手写（不引入 clap）：`argv[1]` 匹配 `/RegServer` / `/UnregServer`（大小写不敏感）；其余忽略。`-count` **不**走 args（用 env，见 §7）。
+手写（不引入 clap）：`argv[1]` 匹配 `/RegServer` / `/UnregServer`（大小写不敏感）；其余忽略。`-count` **不**走 args（现行用 ini/env，见 §7）。
 
 ---
 
-## 7. 配置（环境变量）
+## 7. 配置（现行：ini 优先 + 环境变量 fallback）
+
+> 初始设计仅环境变量；现行实现已改为 exe 同目录 `opc-da-server-sim.ini` 的
+> `count = N` 优先（SCM 启动也可生效），缺失/非法时 fallback 环境变量，详见 README。
 
 ```rust
 fn read_count() -> usize {
@@ -265,7 +271,7 @@ Kepware / Matrikon / Graybox 等 GUI client 枚举到 `opc-da-rs OPC DA Simulati
 |---|---|---|
 | 1 | `/RegServer` 需管理员权限 | README 注明；`scripts/` 可加提权 helper（后续） |
 | 2 | SCM 自动启动不带 env → count 落回默认 | §7 已述；主场景（手动启动）不受影响 |
-| 3 | `LockServer` no-op（`class_factory.rs:53-58`）→ 无法优雅退出 | 保持 Ctrl+C；README 注明为已知限制，不在此修库 |
+| 3 | `LockServer` no-op（`class_factory.rs:53-58`）→ 无法优雅退出 | **已解决**：`LockServer` 已接 `CoAddRefServerProcess`/`CoReleaseServerProcess`；Ctrl+C 经 `runtime::serve` 优雅关停并广播 `IOPCShutdown` |
 | 4 | CLSID 双视图写 | 库 `registry::register` 已处理（`KEY_WOW64_64KEY \| KEY_WOW64_32KEY`），照搬即可 |
 | 5 | 远程 DCOM 激活需 OPCproxy.dll + Service/RunAs | README 注明；本机 e2e 不涉及 |
 | 6 | `opc-da-client-test` ProgID 改动要进质量门回归 | §9.3 的改动作为本任务一部分，同 PR 提交 |

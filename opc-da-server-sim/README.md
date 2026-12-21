@@ -5,8 +5,8 @@
 完整示范「接入自定义 `DataSource` + 注册 + 运行」流程，便于下游照抄改造成自己的协议网关 server
 （Modbus / S7 / UA 桥接等）。
 
-- **Windows-only**（OPC DA 基于 COM/DCOM；非 Windows 由 `opc-da-server` 的 `compile_error!` 拒编译）。
-- **薄包装**：复制库 bin 的 COM 编排骨架，仅替换 ProgID / CLSID / `DataSource`。
+- **Windows-only**（OPC DA 基于 COM/DCOM；非 Windows 由本 crate 与 `opc-da-server` 的 `compile_error!` 拒编译）。
+- **薄包装**：复用库 `runtime::serve` 的统一 COM 编排（MTA/安全/注册/关停广播），仅替换 ProgID / CLSID / `DataSource`。
 
 ## 功能
 
@@ -23,12 +23,12 @@
 
 ```
 opc-da-server-sim/
-├── Cargo.toml          # name=opc-da-server-sim；deps: opc-da-server, opc-da-client, windows
+├── Cargo.toml          # name=opc-da-server-sim；deps: opc-da-server, tracing, tracing-subscriber, tracing-appender-localtime, windows
 └── src/
-    ├── main.rs         # cfg(target_os=windows) 门控 + args(/RegServer /UnregServer) + main()
-    ├── runtime.rs      # CLSID/ProgID 常量 + build_registration + run_register/unregister/run_server（COM 编排）
-    ├── data_source.rs  # SimDataSource: DataSource trait 实现 + VARIANT helper + read/write
-    ├── tags.rs         # TagType 表 + expand_ids(count) + build_namespace_tree（按 '.' Trie 建树）
+    ├── main.rs         # cfg(target_os=windows) 门控 + args(/RegServer /UnregServer) + main() + 日志初始化
+    ├── runtime.rs      # CLSID/ProgID 常量 + build_registration + ini/env count 解析 + run_server（调用库 runtime::serve）
+    ├── data_source.rs  # SimDataSource: DataSource trait 实现 + WriteSlot(VQT) + read/write/write_vqt
+    ├── tags.rs         # TagType 表 + expand_ids(count)/total_tags + build_namespace_tree（按 '.' Trie 建树）
     └── waveform.rs     # enum TagKind + value() 纯函数生成器
 ```
 
@@ -69,8 +69,10 @@ target\debug\opc-da-server-sim.exe
 # opc-da-server-sim.ini 内容：count = 10000
 ```
 
-启动后输出 `opc-da-server-sim: serving (ProgID=opc-da-rs.Sim.1, N tags, Ctrl+C 退出)` 并阻塞。
-**Ctrl+C 终止**（库 `LockServer` 暂为 no-op，无优雅退出路径，见下「已知限制」）。
+启动后输出 `opc-da-server-sim: serving (ProgID=opc-da-rs.Sim.1, N tags, count=..., pid=..., launched_by=..., Ctrl+C 退出)` 并阻塞。
+**Ctrl+C 优雅退出**：监听 console 控制事件 → 向已 `Advise` `IOPCShutdown` 的 client 广播
+`opc-da-server-sim shutting down` → 撤销类对象后退出（由库 `runtime::serve` 统一实现；
+`LockServer` 已接 `CoAddRefServerProcess` / `CoReleaseServerProcess`）。
 
 ### tag 数量配置（`opc-da-server-sim.ini`）
 
@@ -83,13 +85,15 @@ target\debug\opc-da-server-sim.exe
 count = 10000
 ```
 
-- 解析规则：逐行找 `count` 开头 + `=` + 数字的行；`1..=100000` 之外 clamp 回默认 100。
-- 文件缺失 → fallback 环境变量 `OPC_DA_SIM_COUNT` → 再 fallback 默认 100。
+- 解析规则：逐行找 `count = <N>`（key 大小写不敏感，忽略 `#`/`;` 注释与行内注释）。
+- 越界值（`1..=100000` 之外）告警并回落默认 100；文件缺失/不可读/值非法时 fallback 环境变量
+  `OPC_DA_SIM_COUNT`（非法值同样告警忽略），再 fallback 默认 100。
 - **手动启动和 SCM 自动启动都会读 ini**——client 直接拽起的实例同样带 count。
 
 ### 日志（`<exe 同目录>\logs\`）
 
-SCM 拽起的 server 无控制台，日志写**文件**（`tracing`，`DEBUG` 级，每日滚动）：
+SCM 拽起的 server 无控制台，日志写**文件**（`tracing`，默认 `DEBUG` 级，每日滚动，**最多保留
+最近 7 份**）：
 
 ```
 target\release\logs\opc-da-server-sim.log.YYYY-MM-DD
@@ -97,7 +101,11 @@ target\release\logs\opc-da-server-sim.log.YYYY-MM-DD
 
 - 内容：库 `opc-da-server` 的 COM 方法日志（`AddGroup` / `AddItems`（含 item_id 与成败）/
   `SyncIO::Read` / `Write` / `Advise` / `Unadvise` / `BrowseOPCItemIDs`（含返回数））+ sim 启动信息。
-- 手动启动时 stderr 同步输出同一份日志（`RUST_LOG` 可覆盖级别，但默认固定 `DEBUG`）。
+- 手动启动时 stderr 同步输出同一份日志（默认 `DEBUG`；可用 `RUST_LOG` 覆盖级别，如
+  `RUST_LOG=info`。SCM 不继承 shell env，故 SCM 启动恒为默认 `DEBUG`）。
+- 日志文件 appender 初始化失败（exe 目录只读 / 磁盘满 / 权限不足）不 panic：打印告警并降级为
+  仅 stderr，server 仍可启动。
+- `/RegServer`、`/UnregServer` 不初始化日志（不在 exe 目录创建 `logs/`）。
 - 排查 client 互操作问题：看 `AddItems` 行的 `item=` / `result=` 是否 `invalid`（item_id 不在
   命名空间），`BrowseOPCItemIDs` 的 `count=` 是否符合预期。
 
@@ -106,7 +114,7 @@ target\release\logs\opc-da-server-sim.log.YYYY-MM-DD
 | item_id 模板 | dtype | 波形 | 可写 | EU range |
 |---|---|---|---|---|
 | `Random.Int4.{i}` | VT_I4 | random 0..=100 | 否 | (0, 100) |
-| `Random.Real8.{i}` | VT_R8 | random 0.0..100.0 | 否 | (0, 100) |
+| `Random.Real8.{i}` | VT_R8 | random 0.00..100.00（两位小数） | 否 | (0, 100) |
 | `Square.Real8.{i}` | VT_R8 | 方波 0/100 | 否 | (0, 100) |
 | `Sawtooth.Real8.{i}` | VT_R8 | 锯齿 0..100 | 否 | (0, 100) |
 | `Triangle.Real8.{i}` | VT_R8 | 三角 0..100..0 | 否 | (0, 100) |
@@ -117,18 +125,26 @@ target\release\logs\opc-da-server-sim.log.YYYY-MM-DD
 
 `{i}` = 0..count-1。browse 树形：`Random → Int4 → {0,1,...}`（数字索引叶）。
 
+- **VQT 写**：可写 tag 支持 `IOPCSyncIO2::WriteVQT` / `IOPCAsyncIO3::WriteVQT` 的 quality 与
+  timestamp 覆盖（后续 `read` 原样回读）；普通 `Write` 会清除覆盖，回落 `GOOD` + 当前时间。
+- **EU range**：仅作为 `item_range` 元数据（供订阅 deadband 计算），写值按原样存储，不截断/拒绝。
+  带 range 的 tag 还会在 `IOPCItemProperties` / `IOPCBrowse` 属性块中暴露 `EU_TYPE` /
+  `LOW_EU` / `HIGH_EU`（共 7 个属性；无 range 的 tag 仍为 4 个内置属性）。
+- **请求类型**：仅接受 canonical 类型（或 0）；请求转换类型/非空 access path/blob 会逐项拒绝
+  （`OPC_E_BADTYPE` / `OPC_E_UNKNOWNPATH` / `E_INVALIDARG`）。
+
 ## 配置优先级
 
 | 来源 | 说明 |
 |---|---|
-| `opc-da-server-sim.ini`（exe 同目录）| **首选**。`count = N` 行；SCM 自动启动也生效 |
-| `OPC_DA_SIM_COUNT`（环境变量）| fallback；仅手动启动（终端继承 env）时可靠 |
+| `opc-da-server-sim.ini`（exe 同目录）| **首选**。`count = N` 行（大小写不敏感/支持注释）；SCM 自动启动也生效；越界值告警回落默认 100，非法/缺失回退 env |
+| `OPC_DA_SIM_COUNT`（环境变量）| ini 缺失/非法时 fallback；仅手动启动（终端继承 env）时可靠 |
 | 默认 | 100（801 tag）|
 
 ## 测试
 
 ```bash
-cargo test -p opc-da-server-sim    # 30 单测：waveform(6) + tags(5) + data_source(18) + runtime(1)
+cargo test -p opc-da-server-sim    # 38 单测：waveform(8) + tags(5) + data_source(22) + runtime(3)
 ```
 
 数据源正确性（值域 / read-write 往返 / 越界语义 / deadband EU）由单测覆盖。端到端互操作用标准
@@ -136,8 +152,6 @@ OPC client 手测（browse / read / write / subscribe）。
 
 ## 已知限制
 
-- **Ctrl+C 退出**：库 `IClassFactory::LockServer` 暂为 no-op，`CoReleaseServerProcess()==0` 优雅退出未接线
-  （库后续阶段实装）；目前靠控制台默认 Ctrl+C 终止。
 - **远程 DCOM 激活**：跨机连接需 `OPCproxy.dll` + server 以 Windows Service / RunAs 方式运行
   （console EXE 仅本机激活）。本机 e2e 不涉及。
 - **`/RegServer` 需管理员**：写 `HKLM` / `HKCR`。

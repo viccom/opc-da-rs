@@ -7,18 +7,10 @@
 
 use std::path::Path;
 
-use opc_da_client::bindings::da::{CATID_OPCDAServer10, CATID_OPCDAServer20, CATID_OPCDAServer30};
 use opc_da_server::class_factory::{CLSID_OPC_DA_SERVER, Factory};
-use opc_da_server::registry::{ServerRegistration, register, unregister};
+use opc_da_server::registry::{OPC_DA_CATIDS, ServerRegistration, register, unregister};
 use windows::Win32::System::Com::IClassFactory;
-use windows::core::{GUID, Interface, Result};
-
-/// server 实现的 OPC DA 规范版本 CATID（注册 Implemented Categories 用）。
-const CATIDS: [GUID; 3] = [
-    CATID_OPCDAServer10::IID,
-    CATID_OPCDAServer20::IID,
-    CATID_OPCDAServer30::IID,
-];
+use windows::core::Result;
 
 /// 构造 server 注册参数（`/RegServer` 与 `/UnregServer` 共用）。
 fn build_registration(exe_path: &Path) -> ServerRegistration<'_> {
@@ -27,7 +19,7 @@ fn build_registration(exe_path: &Path) -> ServerRegistration<'_> {
         prog_id: "opc-da-rs.Server.1",
         version_independent_prog_id: "opc-da-rs.Server",
         exe_path,
-        catids: &CATIDS,
+        catids: &OPC_DA_CATIDS,
         // AppID 复用 CLSID（DCOM 远程激活所需；独立 AppID 待 DCOM 多实例部署再分）。
         app_id: CLSID_OPC_DA_SERVER,
         description: "opc-da-rs OPC DA Server",

@@ -7,6 +7,7 @@
 //! 位宽（已知坑，见 CLAUDE.md）：双视图写入（`KEY_WOW64_64KEY` + `KEY_WOW64_32KEY`），
 //! 让 32 位 OPCEnum 也能枚举到（否则 OPCEnum 读 WOW6432Node 32 位视图，单写 64 位视图找不到）。
 
+use opc_da_client::bindings::da::{CATID_OPCDAServer10, CATID_OPCDAServer20, CATID_OPCDAServer30};
 use std::path::Path;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
@@ -14,7 +15,14 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
     RegSetValueExW,
 };
-use windows::core::{GUID, PCWSTR, Result};
+use windows::core::{GUID, Interface, PCWSTR, Result};
+
+/// OPC DA 1.0/2.0/3.0 的 CATID 列表（`Implemented Categories` 注册用；下游 server 复用）。
+pub const OPC_DA_CATIDS: [GUID; 3] = [
+    CATID_OPCDAServer10::IID,
+    CATID_OPCDAServer20::IID,
+    CATID_OPCDAServer30::IID,
+];
 
 /// server 注册参数。
 #[derive(Clone)]
