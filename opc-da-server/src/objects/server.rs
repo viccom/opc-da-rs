@@ -49,8 +49,16 @@ use opc_da_client::bindings::da::{
 };
 
 use crate::data_source::{DataSource, NsNode, NsOrganization, now_filetime};
-use crate::objects::group::GroupInner;
-use crate::objects::{ConnectionPoint, GroupObj, StringEnum, pwstr_to_string};
+use crate::objects::group::{
+    CloneRegistrar, ClonedGroupRegistration, GroupInner, clamp_deadband_pct,
+};
+use crate::objects::opc_error::{
+    OPC_E_BADRIGHTS, OPC_E_BADTYPE, OPC_E_INVALID_PID, OPC_E_INVALIDCONTINUATIONPOINT,
+    OPC_E_INVALIDHANDLE, OPC_E_UNKNOWNITEMID, OPC_E_UNKNOWNPATH, OPC_S_INUSE, map_write_error,
+};
+use crate::objects::{
+    ConnectionPoint, ConnectionPointContainerHandle, GroupObj, StringEnum, pwstr_to_string,
+};
 
 /// OPC DA Server COM 对象。
 ///
@@ -67,7 +75,7 @@ use crate::objects::{ConnectionPoint, GroupObj, StringEnum, pwstr_to_string};
     IOPCBrowseServerAddressSpace
 )]
 pub struct ServerObj {
-    inner: Mutex<ServerInner>,
+    inner: Arc<Mutex<ServerInner>>,
     data_source: Arc<dyn DataSource>,
     /// 进程启动时刻（构造时记录一次；`GetStatus::ftStartTime` 固定填此，client 据此算 uptime）。
     start_time: FILETIME,
@@ -77,6 +85,9 @@ pub struct ServerObj {
     /// shutdown 连接点的 sink 表共享句柄（`cookie → GIT cookie`）。进程关停时
     /// [`notify_all_shutdown`] 经 GIT 取 proxy 调 `ShutdownRequest`。
     shutdown_sinks: ShutdownSinkMap,
+    /// shutdown `IConnectionPoint` 的 container 弱引用槽（构造后回填，供
+    /// `GetConnectionPointContainer` 反向查询）。
+    shutdown_cp_container: ConnectionPointContainerHandle,
 }
 
 /// shutdown sink 表的共享句柄（`cookie → GIT cookie`）。
@@ -122,15 +133,22 @@ impl ServerObj {
         // sinks 表需在连接点转成 IConnectionPoint 接口前取出（与 GroupObj 同法）。
         let cp = ConnectionPoint::<IOPCShutdown>::new();
         let shutdown_sinks = cp.sinks_arc();
+        let shutdown_cp_container = cp.container_handle();
         locked(&SHUTDOWN_SINKS).push(Arc::downgrade(&shutdown_sinks));
         Self {
-            inner: Mutex::new(ServerInner::new()),
+            inner: Arc::new(Mutex::new(ServerInner::new())),
             data_source,
             start_time: now_filetime(),
-            // shutdown_cp 未 attach container（见 ConnectionPoint::GetConnectionPointContainer 注释）。
             shutdown_cp: cp.into(),
             shutdown_sinks,
+            shutdown_cp_container,
         }
+    }
+
+    /// shutdown 连接点的 container 弱引用槽句柄（`Factory::CreateInstance` 在对象转成
+    /// `IConnectionPointContainer` 后回填）。
+    pub(crate) fn shutdown_cp_container_handle(&self) -> ConnectionPointContainerHandle {
+        self.shutdown_cp_container.clone()
     }
 
     /// 只向本 ServerObj 的客户端发关停通知（测试/定制关停路径用）。
@@ -140,9 +158,8 @@ impl ServerObj {
     }
 }
 
-/// OPC DA 错误码：item ID 不存在（`OPC_BASE=0xC0040000` + 7）。
-#[allow(clippy::cast_possible_wrap)] // HRESULT 失败码用负 i32 表示（COM 约定）
-const OPC_E_UNKNOWNITEMID: HRESULT = HRESULT(0xC004_0007u32 as i32);
+/// IOPCCommon 支持的 locale：0（系统默认）+ en-US(1033)。错误串/属性描述目前仅英文。
+const SUPPORTED_LOCALE_IDS: [u32; 2] = [0, 1033];
 
 /// Server 的可变状态（group 注册表 + handle 分配器）。`Mutex` 守护，跨 COM 调用线程。
 struct ServerInner {
@@ -162,6 +179,12 @@ struct ServerInner {
     /// `IOPCCommon::SetClientName` 设的 client 名（诊断用）。
     client_name: String,
 }
+
+#[allow(clippy::non_send_fields_in_send_ty)] // IUnknown MTA 句柄（见下方 SAFETY）
+// SAFETY: ServerInner 只持有 MTA COM 接口句柄（IUnknown）与纯 Rust 状态；所有访问都在
+// `Mutex<ServerInner>` 内。CloneGroup 注册回调需要与 COM 调用线程共享该 Mutex（同一 MTA
+// 约定，同 `public_groups::SharedUnknown`），故向编译器显式承诺 Send。
+unsafe impl Send for ServerInner {}
 
 /// `ServerObj` 释放时注销它登记过的 public group。
 ///
@@ -222,6 +245,13 @@ fn error_string(hr: HRESULT) -> String {
         E_INVALIDARG => "Invalid argument",
         E_POINTER => "Invalid pointer",
         E_OUTOFMEMORY => "Out of memory",
+        OPC_E_INVALIDHANDLE => "Invalid item/group handle",
+        OPC_E_BADTYPE => "Bad data type",
+        OPC_E_BADRIGHTS => "Access rights do not allow the operation",
+        OPC_E_UNKNOWNITEMID => "Unknown item ID",
+        OPC_E_UNKNOWNPATH => "Unknown access path",
+        OPC_E_INVALID_PID => "Invalid property ID",
+        OPC_E_INVALIDCONTINUATIONPOINT => "Invalid continuation point",
         _ => return format!("HRESULT 0x{:08X}", hr.0 as u32),
     };
     core.to_string()
@@ -266,11 +296,10 @@ impl IOPCServer_Impl for ServerObj_Impl {
         let name = pwstr_to_string(PWSTR(szname.as_ptr().cast_mut()));
         let active = bactive.as_bool();
         // SAFETY: ptimebias / ppercentdeadband 为 COM in 指针（调用方契约：非 null 时有效）。
-        let (time_bias, percent_deadband) = unsafe {
-            (
-                ptimebias.as_ref().copied().unwrap_or(0),
-                ppercentdeadband.as_ref().copied().unwrap_or(0.0),
-            )
+        let time_bias = unsafe { ptimebias.as_ref().copied() }.unwrap_or(0);
+        let percent_deadband = match unsafe { ppercentdeadband.as_ref().copied() } {
+            Some(pct) => clamp_deadband_pct(pct).ok_or_else(|| Error::from(E_INVALIDARG))?,
+            None => 0.0,
         };
         tracing::debug!(
             method = "AddGroup",
@@ -296,7 +325,7 @@ impl IOPCServer_Impl for ServerObj_Impl {
             let mut inner = locked(&self.inner);
             let h = inner.alloc_handle();
             // 创建 GroupObj（DataSource + group state 初值，含 h_server=h）。
-            let group_obj = GroupObj::new(
+            let mut group_obj = GroupObj::new(
                 self.data_source.clone(),
                 name.clone(),
                 active,
@@ -307,10 +336,32 @@ impl IOPCServer_Impl for ServerObj_Impl {
                 hclientgroup,
                 h,
             );
+            // 注入 clone 注册回调：CloneGroup 产物登记回本 ServerObj（可枚举/按名查/RemoveGroup）。
+            let server_inner = Arc::downgrade(&self.inner);
+            let registrar: CloneRegistrar = Arc::new(move |reg: ClonedGroupRegistration| {
+                let Some(server) = server_inner.upgrade() else {
+                    return;
+                };
+                let unk = reg.unk.clone();
+                {
+                    let mut inner = locked(&server);
+                    inner.groups.insert(reg.h_server_group, unk.clone());
+                    inner.group_inners.insert(reg.h_server_group, reg.inner);
+                    inner.group_keys.insert(reg.h_server_group, reg.sched_key);
+                }
+                // registry 是独立锁：放在 server inner 锁外（锁序与 AddGroup 一致）。
+                crate::objects::public_groups::register(reg.sched_key, reg.name, unk);
+            });
+            group_obj.set_clone_registrar(registrar);
             // 进程级 public group 注册表的主键（group 内部自增，跨 ServerObj 唯一）。
             let sched_key = group_obj.sched_key();
             let inner_arc = group_obj.inner_arc();
+            let data_cp_container = group_obj.data_cp_container_handle();
             let group_unk: IUnknown = group_obj.into();
+            // group 已转为 COM 对象：回填 data_cp 的 container 弱引用（GetConnectionPointContainer）。
+            if let Ok(container) = group_unk.cast::<IConnectionPointContainer>() {
+                data_cp_container.attach(&container);
+            }
             // client 传 riid（通常 IID_IOPCItemMgt）——QI 到该接口返回对应 vtable 指针。
             // SAFETY: riid 调用方提供；query 成功填 raw + AddRef，失败 raw 不改。
             let hr = unsafe { group_unk.query(riid, &raw mut raw) };
@@ -450,8 +501,17 @@ impl IOPCServer_Impl for ServerObj_Impl {
         }
     }
 
-    fn RemoveGroup(&self, hservergroup: u32, _bforce: BOOL) -> Result<()> {
+    fn RemoveGroup(&self, hservergroup: u32, bforce: BOOL) -> Result<()> {
         let mut inner = locked(&self.inner);
+        // bForce=FALSE 且 group 仍有 item：按规范返回成功码 OPC_S_INUSE，不删除。
+        if !bforce.as_bool()
+            && inner
+                .group_inners
+                .get(&hservergroup)
+                .is_some_and(|g| !locked(g).items.is_empty())
+        {
+            return Err(OPC_S_INUSE.into());
+        }
         let removed = inner.groups.remove(&hservergroup).is_some();
         inner.group_inners.remove(&hservergroup);
         let sched_key = inner.group_keys.remove(&hservergroup);
@@ -462,7 +522,7 @@ impl IOPCServer_Impl for ServerObj_Impl {
         if removed {
             Ok(())
         } else {
-            Err(E_INVALIDARG.into())
+            Err(OPC_E_INVALIDHANDLE.into())
         }
     }
 
@@ -544,13 +604,26 @@ impl IOPCServerPublicGroups_Impl for ServerObj_Impl {
     ///
     /// 只删除注册表条目；group 对象仍由持有它的 client 与创建方 `ServerObj` 的引用维持
     /// （COM 引用计数语义）。handle 未命中或该 group 非 public 时返回 `E_INVALIDARG`。
-    fn RemovePublicGroup(&self, hservergroup: u32, _bforce: BOOL) -> Result<()> {
+    fn RemovePublicGroup(&self, hservergroup: u32, bforce: BOOL) -> Result<()> {
         // 只允许移除本 ServerObj 拥有的 group：`hServerGroup` 在每个 ServerObj 都从 1 起分配，
         // 直接在进程级注册表按 handle 匹配会误删别的 client 的 public group。
-        let key = locked(&self.inner).group_keys.get(&hservergroup).copied();
-        let Some(key) = key else {
-            return Err(E_INVALIDARG.into());
+        let (key, in_use) = {
+            let inner = locked(&self.inner);
+            let key = inner.group_keys.get(&hservergroup).copied();
+            let in_use = !bforce.as_bool()
+                && inner
+                    .group_inners
+                    .get(&hservergroup)
+                    .is_some_and(|g| !locked(g).items.is_empty());
+            drop(inner);
+            (key, in_use)
         };
+        let Some(key) = key else {
+            return Err(OPC_E_INVALIDHANDLE.into());
+        };
+        if in_use {
+            return Err(OPC_S_INUSE.into());
+        }
         if crate::objects::public_groups::remove_public(key) {
             tracing::debug!(method = "RemovePublicGroup", h_server_group = hservergroup);
             Ok(())
@@ -562,7 +635,10 @@ impl IOPCServerPublicGroups_Impl for ServerObj_Impl {
 
 impl IOPCCommon_Impl for ServerObj_Impl {
     fn SetLocaleID(&self, dwlcid: u32) -> Result<()> {
-        // 记下 locale（错误串仍为固定英文——本地化表未实现，但 GetLocaleID 需如实回读）。
+        if !SUPPORTED_LOCALE_IDS.contains(&dwlcid) {
+            return Err(E_INVALIDARG.into());
+        }
+        // 记下 locale（错误串/属性描述目前仅英文；GetLocaleID 如实回读）。
         locked(&self.inner).locale = dwlcid;
         tracing::debug!(method = "SetLocaleID", lcid = dwlcid);
         Ok(())
@@ -576,12 +652,7 @@ impl IOPCCommon_Impl for ServerObj_Impl {
         if pdwcount.is_null() || pdwlcid.is_null() {
             return Err(E_POINTER.into());
         }
-        // 当前支持的 locale：0（系统默认）+ 当前已设的（若非 0）。
-        let current = locked(&self.inner).locale;
-        let mut lcids = vec![0u32];
-        if current != 0 {
-            lcids.push(current);
-        }
+        let lcids = SUPPORTED_LOCALE_IDS;
         // SAFETY: CoTaskMemAlloc lcids.len() 个 u32，所有权交 client。
         let lcid_ptr = unsafe { CoTaskMemAlloc(size_of::<u32>() * lcids.len()) }.cast::<u32>();
         if lcid_ptr.is_null() {
@@ -649,10 +720,11 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
         let meta = self
             .data_source
             .item_meta(&item_id)
-            .ok_or_else(|| Error::from(E_INVALIDARG))?;
-        // 4 property: DATATYPE / VALUE / QUALITY / ACCESS_RIGHTS——元数据单一来源
+            .ok_or_else(|| Error::from(OPC_E_UNKNOWNITEMID))?;
+        // 内置 4 属性 + 数据源声明 EU range 时的 EU_TYPE/LOW_EU/HIGH_EU——元数据单一来源
         // （与 IOPCBrowse 的属性块同源，见 item_properties 模块）。
-        let props = crate::objects::item_properties::builtin_specs(meta);
+        let range = self.data_source.item_range(&item_id);
+        let props = crate::objects::item_properties::available_specs(meta, range);
         let n = props.len();
         // SAFETY: CoTaskMemAlloc 3 数组（ids/descs/vts），所有权交 client。checked_mul 防
         // 32 位 wrapping 溢出（dwcount 经 client 传入，32 位 usize 下 size_of*n 可能 wrap
@@ -749,7 +821,7 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
         let meta = self
             .data_source
             .item_meta(&item_id)
-            .ok_or_else(|| Error::from(E_INVALIDARG))?;
+            .ok_or_else(|| Error::from(OPC_E_UNKNOWNITEMID))?;
         // SAFETY: CoTaskMemAlloc values[n] + errors[n]。checked_mul 防 32 位溢出（见上）。
         let values_ptr = unsafe {
             CoTaskMemAlloc(
@@ -776,12 +848,13 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
             return Err(E_OUTOFMEMORY.into());
         }
         let (read_v, read_q, _) = self.data_source.read(&item_id);
+        let range = self.data_source.item_range(&item_id);
         for i in 0..n {
             // SAFETY: pdwpropertyids 含 dwcount 个 u32；i < n。
             let pid = unsafe { *pdwpropertyids.add(i) };
-            // 取值与 IOPCBrowse 属性块同源（item_properties）；未知 id → VT_EMPTY + E_INVALIDARG。
+            // 取值与 IOPCBrowse 属性块同源（item_properties）；未知 id → VT_EMPTY + OPC_E_INVALID_PID。
             let (v, hr) =
-                crate::objects::item_properties::property_value(pid, meta, &read_v, read_q);
+                crate::objects::item_properties::property_value(pid, meta, &read_v, read_q, range);
             // SAFETY: values_ptr / errors_ptr 各 n 槽（CoTaskMemAlloc 未初始化裸内存）；i < n。
             // VARIANT 有 Drop（VariantClear）——必须 ptr::write（纯 memcpy，不 drop 目的地）；
             // 用 `*p = v` 会先对目的地跑 Drop → VariantClear(未初始化垃圾 vt) → 若垃圾 vt 是
@@ -818,7 +891,7 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
         let n = dwcount as usize;
         let item_id = pwstr_to_string(PWSTR(szitemid.as_ptr().cast_mut()));
         if self.data_source.item_meta(&item_id).is_none() {
-            return Err(E_INVALIDARG.into());
+            return Err(OPC_E_UNKNOWNITEMID.into());
         }
         // SAFETY: CoTaskMemAlloc ids[n] + errors[n]。checked_mul 防 32 位溢出（见上）。
         let ids_ptr = unsafe {
@@ -849,10 +922,10 @@ impl IOPCItemProperties_Impl for ServerObj_Impl {
             // SAFETY: pdwpropertyids 含 dwcount 个 u32；i < n。
             let pid = unsafe { *pdwpropertyids.add(i) };
             // flat: VALUE/QUALITY 可作为 item browse → property item id = item_id；
-            // 其他 property 非 item → 空串 + E_INVALIDARG。
+            // 其他 property 非 item → 空串 + OPC_E_INVALID_PID。
             let (id_str, hr) = match pid {
                 OPC_PROPERTY_VALUE | OPC_PROPERTY_QUALITY => (item_id.clone(), S_OK),
-                _ => (String::new(), E_INVALIDARG),
+                _ => (String::new(), OPC_E_INVALID_PID),
             };
             let w: Vec<u16> = id_str.encode_utf16().chain(std::iter::once(0)).collect();
             // SAFETY: 分配 w.len()*2（≥2，含 null）。
@@ -1246,9 +1319,16 @@ impl IOPCItemIO_Impl for ServerObj_Impl {
                 unsafe { (pcwstr_to_string(*pszitemids.add(i)), &*pitemvqt.add(i)) };
             let quality = vqt.bQualitySpecified.as_bool().then_some(vqt.wQuality);
             let timestamp = vqt.bTimeStampSpecified.as_bool().then_some(vqt.ftTimeStamp);
-            let hr = self
-                .data_source
-                .write_vqt(&item_id, &vqt.vDataValue, quality, timestamp);
+            let hr = match self.data_source.item_meta(&item_id) {
+                None => OPC_E_UNKNOWNITEMID,
+                Some(meta) if !meta.writable => OPC_E_BADRIGHTS,
+                Some(_) => map_write_error(self.data_source.write_vqt(
+                    &item_id,
+                    &vqt.vDataValue,
+                    quality,
+                    timestamp,
+                )),
+            };
             // SAFETY: errors_ptr 含 n 个槽；i < n。
             unsafe { *errors_ptr.add(i) = hr };
         }
@@ -1271,7 +1351,7 @@ fn alloc_wide_str(s: &str) -> PWSTR {
 
 /// 把一个 item 的属性块搬进 COM 内存（`tagOPCITEMPROPERTIES`）。
 ///
-/// - 未知 item / 无属性 → 零化块 + `hrErrorID = E_INVALIDARG`；
+/// - 未知 item / 无属性 → 零化块 + `hrErrorID = OPC_E_UNKNOWNITEMID`；
 /// - 分配失败 → 零化块 + `hrErrorID = E_OUTOFMEMORY`（已分配的串先释放）。
 fn alloc_property_block(
     ds: &dyn DataSource,
@@ -1282,7 +1362,7 @@ fn alloc_property_block(
     let props = crate::objects::browse_da3::property_values(ds, item_id, prop_ids, with_values);
     if props.is_empty() {
         return tagOPCITEMPROPERTIES {
-            hrErrorID: E_INVALIDARG,
+            hrErrorID: OPC_E_UNKNOWNITEMID,
             ..Default::default()
         };
     }
@@ -1370,7 +1450,7 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
     /// `GetProperties`：批量取 item 属性（DA 3.0；不需要建 group）。
     ///
     /// `dwPropertyCount == 0` 表示"全部内置属性"；未知 item 的那一项 `hrErrorID` 为
-    /// `E_INVALIDARG`、属性数为 0。
+    /// `OPC_E_UNKNOWNITEMID`、属性数为 0。
     fn GetProperties(
         &self,
         dwitemcount: u32,
@@ -1479,7 +1559,7 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
             let cp = pwstr_to_string(cp_in);
             match crate::objects::browse_da3::parse_continuation(&cp) {
                 Some((id, offset)) if id == item_id => offset,
-                _ => return Err(Error::from(E_INVALIDARG)),
+                _ => return Err(Error::from(OPC_E_INVALIDCONTINUATIONPOINT)),
             }
         };
         let name_filter = pcwstr_to_string(*szelementnamefilter);
@@ -1631,14 +1711,17 @@ mod tests {
 
     use super::ServerObj;
     use crate::data_source::GeneratedDataSource;
+    use crate::objects::opc_error::{
+        OPC_E_BADRIGHTS, OPC_E_INVALID_PID, OPC_E_INVALIDCONTINUATIONPOINT, OPC_E_UNKNOWNITEMID,
+    };
     use crate::objects::pwstr_to_string;
     use opc_da_client::bindings::comn::IOPCCommon;
     use opc_da_client::bindings::da::{
-        IEnumOPCItemAttributes, IOPCBrowseServerAddressSpace, IOPCItemIO, IOPCItemMgt,
-        IOPCItemProperties, IOPCServer, IOPCServerPublicGroups, OPC_BRANCH, OPC_BROWSE_DOWN,
-        OPC_BROWSE_TO, OPC_BROWSE_UP, OPC_FLAT, OPC_LEAF, OPC_NS_FLAT, OPC_NS_HIERARCHIAL,
-        tagOPCBROWSEDIRECTION, tagOPCBROWSEELEMENT, tagOPCBROWSETYPE, tagOPCITEMPROPERTIES,
-        tagOPCITEMVQT,
+        IEnumOPCItemAttributes, IOPCBrowseServerAddressSpace, IOPCDataCallback, IOPCItemIO,
+        IOPCItemMgt, IOPCItemProperties, IOPCServer, IOPCServerPublicGroups, OPC_BRANCH,
+        OPC_BROWSE_DOWN, OPC_BROWSE_TO, OPC_BROWSE_UP, OPC_FLAT, OPC_LEAF, OPC_NS_FLAT,
+        OPC_NS_HIERARCHIAL, tagOPCBROWSEDIRECTION, tagOPCBROWSEELEMENT, tagOPCBROWSETYPE,
+        tagOPCITEMPROPERTIES, tagOPCITEMRESULT, tagOPCITEMVQT,
     };
     use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, FILETIME, S_OK};
     use windows::Win32::System::Com::{
@@ -2122,6 +2205,161 @@ mod tests {
         }
     }
 
+    /// `AddGroup` 的 group 级 deadband：有限值钳到 [0,100]，NaN 返回 E_INVALIDARG 且不建组。
+    #[test]
+    fn add_group_clamps_deadband_and_rejects_nan() {
+        use opc_da_client::bindings::da::IOPCGroupStateMgt;
+        let server: IOPCServer = ServerObj::new().into();
+        let name = wide("db-grp");
+        let mut h = 0u32;
+        let mut revised = 0u32;
+        let mut group: Option<IUnknown> = None;
+        let high = 150.0f32;
+        // SAFETY: server 同进程；name/high/out 指针有效；riid=IOPCItemMgt。
+        unsafe {
+            server
+                .AddGroup(
+                    PCWSTR(name.as_ptr()),
+                    true,
+                    500,
+                    0,
+                    core::ptr::null(),
+                    &raw const high,
+                    0,
+                    &raw mut h,
+                    &raw mut revised,
+                    &<IOPCItemMgt as Interface>::IID,
+                    &raw mut group,
+                )
+                .expect("AddGroup high deadband");
+        }
+        let gs: IOPCGroupStateMgt = group.expect("ppunk").cast().expect("QI IOPCGroupStateMgt");
+        let mut rate = 0u32;
+        let mut active = BOOL::default();
+        let mut gname = PWSTR::null();
+        let mut tb = 0i32;
+        let mut pd = 0.0f32;
+        let mut lc = 0u32;
+        let mut hc = 0u32;
+        let mut hs = 0u32;
+        // SAFETY: gs 同进程；8 个 out 指针有效。
+        unsafe {
+            gs.GetState(
+                &raw mut rate,
+                &raw mut active,
+                &raw mut gname,
+                &raw mut tb,
+                &raw mut pd,
+                &raw mut lc,
+                &raw mut hc,
+                &raw mut hs,
+            )
+            .expect("GetState");
+            assert!((pd - 100.0).abs() < f32::EPSILON, "150% 应钳到 100%");
+            CoTaskMemFree(Some(gname.0.cast()));
+        }
+
+        // NaN deadband：整调用失败，不创建新 group。
+        let nan = f32::NAN;
+        let mut h2 = 0u32;
+        let mut revised2 = 0u32;
+        let mut group2: Option<IUnknown> = None;
+        // SAFETY: 同上。
+        let err = unsafe {
+            server.AddGroup(
+                PCWSTR(name.as_ptr()),
+                true,
+                500,
+                0,
+                core::ptr::null(),
+                &raw const nan,
+                0,
+                &raw mut h2,
+                &raw mut revised2,
+                &<IOPCItemMgt as Interface>::IID,
+                &raw mut group2,
+            )
+        }
+        .expect_err("NaN deadband 应 E_INVALIDARG");
+        assert_eq!(err.code(), E_INVALIDARG);
+        let status_ptr = unsafe { server.GetStatus() }.expect("GetStatus");
+        // SAFETY: GetStatus 返回有效结构；vendor 串由本调用分配。
+        unsafe {
+            assert_eq!((*status_ptr).dwGroupCount, 1, "NaN AddGroup 不应留下 group");
+            CoTaskMemFree(Some((*status_ptr).szVendorInfo.0.cast()));
+            CoTaskMemFree(Some(status_ptr.cast()));
+        }
+    }
+
+    /// `RemoveGroup(bForce=FALSE)` 在 group 仍有 item 时返回 OPC_S_INUSE 且不删除；
+    /// `bForce=TRUE` 才真正删除。
+    #[test]
+    fn remove_group_respects_bforce() {
+        use opc_da_client::bindings::da::tagOPCITEMDEF;
+        use windows::Win32::Foundation::E_INVALIDARG;
+        let server: IOPCServer = ServerObj::new().into();
+        let (h, _rate, group) = add_group_named(&server, "force-grp", 500);
+        let im: IOPCItemMgt = group.cast().expect("QI IOPCItemMgt");
+        let item = wide("Random.Int4");
+        let def = tagOPCITEMDEF {
+            szAccessPath: PWSTR::null(),
+            szItemID: PWSTR(item.as_ptr().cast_mut()),
+            bActive: BOOL::from(true),
+            hClient: 1,
+            dwBlobSize: 0,
+            pBlob: core::ptr::null_mut(),
+            vtRequestedDataType: 0,
+            wReserved: 0,
+        };
+        let mut results: *mut tagOPCITEMRESULT = core::ptr::null_mut();
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: server/group 同进程；def/out 指针有效。
+        unsafe {
+            im.AddItems(1, &raw const def, &raw mut results, &raw mut errs)
+                .expect("AddItems");
+            CoTaskMemFree(Some(results.cast()));
+            CoTaskMemFree(Some(errs.cast()));
+        }
+
+        // bForce=false：S_INUSE 是成功码（安全包装表现为 Ok），但 group 应保留。
+        // SAFETY: server 同进程；参数为标量。
+        unsafe { server.RemoveGroup(h, false) }.expect("S_INUSE 不该是失败");
+        let name = wide("force-grp");
+        // SAFETY: server 同进程；riid=IOPCItemMgt。
+        unsafe {
+            server
+                .GetGroupByName(PCWSTR(name.as_ptr()), &<IOPCItemMgt as Interface>::IID)
+                .expect("bForce=false 不应删除 group");
+        }
+
+        // bForce=true：真正删除。
+        unsafe { server.RemoveGroup(h, true) }.expect("RemoveGroup force");
+        let err = unsafe {
+            server.GetGroupByName(PCWSTR(name.as_ptr()), &<IOPCItemMgt as Interface>::IID)
+        }
+        .expect_err("force 后 group 应已删除");
+        assert_eq!(err.code(), E_INVALIDARG);
+    }
+
+    /// group 的 `IConnectionPoint` 可反向查回 container（两阶段构造 attach 验证）。
+    #[test]
+    fn group_connection_point_returns_container() {
+        let server: IOPCServer = ServerObj::new().into();
+        let (_h, _rate, group) = add_group_named(&server, "cp-grp", 500);
+        let container: IConnectionPointContainer = group.cast().expect("QI container");
+        // SAFETY: container 同进程；IID/out 有效。
+        let cp = unsafe { container.FindConnectionPoint(&IOPCDataCallback::IID) }
+            .expect("FindConnectionPoint(IOPCDataCallback)");
+        // SAFETY: cp 同进程；GetConnectionPointContainer 升级弱引用。
+        let back =
+            unsafe { cp.GetConnectionPointContainer() }.expect("GetConnectionPointContainer");
+        assert_eq!(
+            Interface::as_raw(&back),
+            Interface::as_raw(&container),
+            "group data cp 应回指 group 的 container"
+        );
+    }
+
     // ── browse 过滤 / IOPCItemIO / IOPCCommon locale ────────────────────────
 
     /// `BrowseOPCItemIDs` 的 datatype 过滤：只返回该 canonical 类型的叶子。
@@ -2216,6 +2454,39 @@ mod tests {
         }
     }
 
+    /// `IOPCItemIO::WriteVQT` 错误码：只读 item → BADRIGHTS；未知 item → UNKNOWNITEMID。
+    #[test]
+    fn item_io_write_vqt_maps_opc_error_codes() {
+        use crate::data_source::variant_i4;
+        let io: IOPCItemIO = ServerObj::new().into();
+        let ro: Vec<u16> = "Random.Int4\0".encode_utf16().collect();
+        let unknown: Vec<u16> = "No.Such.Tag\0".encode_utf16().collect();
+        let ids = [PCWSTR(ro.as_ptr()), PCWSTR(unknown.as_ptr())];
+        let make_vqt = || tagOPCITEMVQT {
+            vDataValue: variant_i4(1),
+            bQualitySpecified: BOOL::from(false),
+            wQuality: 0,
+            wReserved: 0,
+            bTimeStampSpecified: BOOL::from(false),
+            dwReserved: 0,
+            ftTimeStamp: FILETIME::default(),
+        };
+        let vqt = [make_vqt(), make_vqt()];
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: io 同进程；ids/vqt/out 指针有效。
+        unsafe {
+            io.WriteVQT(2, ids.as_ptr(), vqt.as_ptr(), &raw mut errs)
+                .expect("ItemIO::WriteVQT");
+            assert_eq!(*errs, OPC_E_BADRIGHTS, "只读 item 应 BADRIGHTS");
+            assert_eq!(
+                *errs.add(1),
+                OPC_E_UNKNOWNITEMID,
+                "未知 item 应 UNKNOWNITEMID"
+            );
+            CoTaskMemFree(Some(errs.cast()));
+        }
+    }
+
     /// `IOPCCommon` 的 locale 往返 + 可用 locale 列表。
     #[test]
     fn common_locale_round_trip() {
@@ -2233,6 +2504,11 @@ mod tests {
             assert_eq!(*ptr, 0);
             assert_eq!(*ptr.add(1), 1033);
             CoTaskMemFree(Some(ptr.cast()));
+
+            // 不支持的 locale → E_INVALIDARG，且已设 locale 不变。
+            let err = c.SetLocaleID(1041).expect_err("不支持 locale 应失败");
+            assert_eq!(err.code(), E_INVALIDARG);
+            assert_eq!(c.GetLocaleID().expect("GetLocaleID"), 1033);
         }
     }
 
@@ -2334,9 +2610,8 @@ mod tests {
 
     /// `CloneGroup` 的产物不经过 `AddGroup`，因此不能转 public（返回 `E_FAIL`）。
     #[test]
-    fn clone_group_cannot_become_public() {
+    fn clone_group_is_registered_and_can_become_public() {
         use opc_da_client::bindings::da::{IOPCGroupStateMgt, IOPCPublicGroupStateMgt};
-        use windows::Win32::Foundation::E_FAIL;
         let server: IOPCServer = ServerObj::new().into();
         let (_h, _rate, group) = add_group_named(&server, "clone-a", 500);
         let gs: IOPCGroupStateMgt = group.cast().expect("QI IOPCGroupStateMgt");
@@ -2346,11 +2621,39 @@ mod tests {
             .expect("CloneGroup");
         let cloned_pgs: IOPCPublicGroupStateMgt =
             cloned.cast().expect("QI IOPCPublicGroupStateMgt");
+        // clone 的 data cp 也应回指自身的 container（CloneGroup 路径的 attach 验证）。
+        let container: IConnectionPointContainer = cloned.cast().expect("QI container");
+        // SAFETY: container 同进程；IID/out 有效。
+        let cp = unsafe { container.FindConnectionPoint(&IOPCDataCallback::IID) }
+            .expect("FindConnectionPoint(IOPCDataCallback)");
+        // SAFETY: cp 同进程；升级弱引用。
+        let back =
+            unsafe { cp.GetConnectionPointContainer() }.expect("GetConnectionPointContainer");
+        assert_eq!(
+            Interface::as_raw(&back),
+            Interface::as_raw(&container),
+            "clone 的 data cp 应回指 clone 的 container"
+        );
+        // clone 已登记到 ServerObj：可按名查找、计入 group count、可转 public。
+        let found = unsafe {
+            server.GetGroupByName(
+                PCWSTR(clone_name.as_ptr()),
+                &<IOPCItemMgt as Interface>::IID,
+            )
+        }
+        .expect("clone 应可按名查找到");
+        assert!(found.cast::<IOPCItemMgt>().is_ok());
+        let status_ptr = unsafe { server.GetStatus() }.expect("GetStatus");
+        // SAFETY: GetStatus 返回有效结构；vendor 串由本调用分配。
+        unsafe {
+            assert_eq!((*status_ptr).dwGroupCount, 2, "source + clone 两个 group");
+            CoTaskMemFree(Some((*status_ptr).szVendorInfo.0.cast()));
+            CoTaskMemFree(Some(status_ptr.cast()));
+        }
         // SAFETY: cloned_pgs 同进程。
-        let err = unsafe { cloned_pgs.MoveToPublic() }.expect_err("克隆组不能转 public");
-        assert_eq!(err.code(), E_FAIL);
-        // SAFETY: 同上；GetState 应仍为 private。
-        assert!(!unsafe { cloned_pgs.GetState().expect("GetState") }.as_bool());
+        unsafe { cloned_pgs.MoveToPublic() }.expect("clone 已登记，可转 public");
+        // SAFETY: 同上。
+        assert!(unsafe { cloned_pgs.GetState().expect("GetState") }.as_bool());
     }
 
     // ── IOPCBrowse（DA 3.0） ────────────────────────────────────────────────
@@ -2449,7 +2752,7 @@ mod tests {
         }
     }
 
-    /// `IOPCBrowse::GetProperties`：批量属性；未知 item 的 `hrErrorID` 为 `E_INVALIDARG`。
+    /// `IOPCBrowse::GetProperties`：批量属性；未知 item 的 `hrErrorID` 为 `OPC_E_UNKNOWNITEMID`。
     #[test]
     fn browse_da3_get_properties_batch() {
         use opc_da_client::bindings::da::IOPCBrowse;
@@ -2466,7 +2769,10 @@ mod tests {
             assert_eq!(k.hrErrorID, S_OK);
             assert_eq!(k.dwNumProperties, 4, "已知 item 4 个属性");
             let u = &*blocks.add(1);
-            assert_eq!(u.hrErrorID, E_INVALIDARG, "未知 item 应报错");
+            assert_eq!(
+                u.hrErrorID, OPC_E_UNKNOWNITEMID,
+                "未知 item 应报 UNKNOWNITEMID"
+            );
             assert_eq!(u.dwNumProperties, 0);
             super::free_property_block(k);
             CoTaskMemFree(Some(blocks.cast()));
@@ -2634,7 +2940,7 @@ mod tests {
             assert_eq!(*errs, S_OK, "已知 item S_OK");
             assert_eq!(
                 *errs.add(1),
-                super::OPC_E_UNKNOWNITEMID,
+                OPC_E_UNKNOWNITEMID,
                 "未知 item 应 OPC_E_UNKNOWNITEMID"
             );
             assert_eq!(*qualities.add(1), crate::data_source::OPC_QUALITY_BAD);
@@ -2696,7 +3002,7 @@ mod tests {
         }
     }
 
-    /// B1：非法续点被拒绝（E_INVALIDARG）且 out 槽保持原指针（不提前释放 → 无悬垂）。
+    /// B1：非法续点被拒绝（OPC_E_INVALIDCONTINUATIONPOINT）且 out 槽保持原指针（不提前释放 → 无悬垂）。
     #[test]
     fn browse_invalid_continuation_rejected_without_freeing() {
         use opc_da_client::bindings::da::{IOPCBrowse, OPC_BROWSE_FILTER_ITEMS};
@@ -2732,7 +3038,7 @@ mod tests {
             )
         }
         .expect_err("非法续点应被拒");
-        assert_eq!(err.code(), E_INVALIDARG);
+        assert_eq!(err.code(), OPC_E_INVALIDCONTINUATIONPOINT);
         // out 槽未被改写/释放：仍等于传入指针。
         assert_eq!(cp.0, original.0, "非法续点时不得改写 out 槽");
         // 测试释放一次（若 server 已提前释放，这里会 double free）。
@@ -2827,7 +3133,7 @@ mod tests {
 
     /// GetItemProperties：值与逐项错误——DATATYPE=canonical 类型码(VT_I2)、VALUE=当前值
     /// (canonical 类型)、QUALITY=Good(VT_I2)、ACCESS_RIGHTS=1(只读 Random)/3(可写 Bucket，
-    /// VT_I4)、未知属性 id → VT_EMPTY + E_INVALIDARG。
+    /// VT_I4)、未知属性 id → VT_EMPTY + OPC_E_INVALID_PID。
     #[test]
     fn item_properties_get_values_exact() {
         use opc_da_client::bindings::da::{
@@ -2845,7 +3151,7 @@ mod tests {
         ];
         // 只读 Random.Int4（canonical VT_I4）：ACCESS_RIGHTS = 1。
         let (vs, es) = read_props(&server, "Random.Int4", &pids);
-        assert_eq!(es, vec![S_OK, S_OK, S_OK, S_OK, E_INVALIDARG]);
+        assert_eq!(es, vec![S_OK, S_OK, S_OK, S_OK, OPC_E_INVALID_PID]);
         // SAFETY: VARIANT 联合体字段读取；各 vt 已由上面的断言确定，按对应类型读是合法的。
         unsafe {
             assert_eq!(vs[0].vt(), VT_I2);
@@ -2880,8 +3186,8 @@ mod tests {
         }
     }
 
-    /// 未知 item → 三方法整调用 E_INVALIDARG；dwcount==0 → E_POINTER（不分配）；
-    /// LookupItemIDs：VALUE/QUALITY → item id，其余 → 空串 + E_INVALIDARG。
+    /// 未知 item → 三方法整调用 OPC_E_UNKNOWNITEMID；dwcount==0 → E_POINTER（不分配）；
+    /// LookupItemIDs：VALUE/QUALITY → item id，其余 → 空串 + OPC_E_INVALID_PID。
     #[test]
     fn item_properties_errors_and_lookup_item_ids() {
         use opc_da_client::bindings::da::{
@@ -2915,7 +3221,7 @@ mod tests {
                     &raw mut vts,
                 )
                 .expect_err("未知 item: Query");
-            assert_eq!(e.code(), E_INVALIDARG);
+            assert_eq!(e.code(), OPC_E_UNKNOWNITEMID);
             let e = server
                 .GetItemProperties(
                     PCWSTR(unknown.as_ptr()),
@@ -2925,7 +3231,7 @@ mod tests {
                     &raw mut errs,
                 )
                 .expect_err("未知 item: Get");
-            assert_eq!(e.code(), E_INVALIDARG);
+            assert_eq!(e.code(), OPC_E_UNKNOWNITEMID);
             let e = server
                 .LookupItemIDs(
                     PCWSTR(unknown.as_ptr()),
@@ -2935,7 +3241,7 @@ mod tests {
                     &raw mut errs,
                 )
                 .expect_err("未知 item: Lookup");
-            assert_eq!(e.code(), E_INVALIDARG);
+            assert_eq!(e.code(), OPC_E_UNKNOWNITEMID);
 
             // dwcount == 0 → E_POINTER（三个方法一致）。
             let e = server
@@ -2972,7 +3278,10 @@ mod tests {
             let got: Vec<String> = (0..4).map(|i| pwstr_to_string(*newids.add(i))).collect();
             let got_errs: Vec<HRESULT> = (0..4).map(|i| *errs.add(i)).collect();
             assert_eq!(got, vec!["Random.Int4", "Random.Int4", "", ""]);
-            assert_eq!(got_errs, vec![S_OK, S_OK, E_INVALIDARG, E_INVALIDARG]);
+            assert_eq!(
+                got_errs,
+                vec![S_OK, S_OK, OPC_E_INVALID_PID, OPC_E_INVALID_PID]
+            );
             for i in 0..4 {
                 CoTaskMemFree(Some((*newids.add(i)).0.cast()));
             }

@@ -4,10 +4,38 @@
 use super::{
     Arc, BOOL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, Error, GUID, GroupObj_Impl, HRESULT,
     IEnumOPCItemAttributes, IOPCItemMgt_Impl, IUnknown, Interface, ItemAttributesEnum,
-    ItemAttributesSnapshot, ItemEntry, OPC_E_INVALIDITEMID, OPC_READABLE, OPC_WRITEABLE, Result,
-    S_OK, locked, prealloc_errors, prealloc_item_results, pwstr_to_string, require_in_ptr,
-    tagOPCITEMDEF, tagOPCITEMRESULT,
+    ItemAttributesSnapshot, ItemEntry, OPC_READABLE, OPC_WRITEABLE, Result, S_OK, locked,
+    prealloc_errors, prealloc_item_results, pwstr_to_string, require_in_ptr, tagOPCITEMDEF,
+    tagOPCITEMRESULT,
 };
+use crate::data_source::{DataSource, ItemMeta};
+use crate::objects::opc_error::{
+    OPC_E_BADTYPE, OPC_E_INVALIDHANDLE, OPC_E_UNKNOWNITEMID, OPC_E_UNKNOWNPATH,
+};
+
+/// 校验一个 `OPCITEMDEF`：item 存在 + access path/blob/requested data type 受支持。
+///
+/// 本 server 不支持 access path、blob 与数据类型转换——分别按规范/约定返回
+/// `OPC_E_UNKNOWNPATH`、`E_INVALIDARG`、`OPC_E_BADTYPE`（不再静默忽略）。
+fn validate_item_def(
+    data_source: &dyn DataSource,
+    def: &tagOPCITEMDEF,
+) -> std::result::Result<ItemMeta, HRESULT> {
+    let item_id = pwstr_to_string(def.szItemID);
+    let Some(meta) = data_source.item_meta(&item_id) else {
+        return Err(OPC_E_UNKNOWNITEMID);
+    };
+    if !pwstr_to_string(def.szAccessPath).is_empty() {
+        return Err(OPC_E_UNKNOWNPATH);
+    }
+    if def.dwBlobSize != 0 || !def.pBlob.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    if def.vtRequestedDataType != 0 && def.vtRequestedDataType != meta.data_type.0 {
+        return Err(OPC_E_BADTYPE);
+    }
+    Ok(meta)
+}
 
 impl IOPCItemMgt_Impl for GroupObj_Impl {
     fn AddItems(
@@ -24,8 +52,8 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
             // SAFETY: pitemarray 含 dwcount 个 OPCITEMDEF（调用方保证）；i < n = dwcount。
             let def = unsafe { &*pitemarray.add(i) };
             let item_id = pwstr_to_string(def.szItemID);
-            match self.data_source.item_meta(&item_id) {
-                Some(meta) => {
+            match validate_item_def(&*self.data_source, def) {
+                Ok(meta) => {
                     tracing::debug!(method = "AddItems", item = %item_id, result = "ok");
                     let h_server = inner.alloc_handle();
                     inner.items.insert(
@@ -64,9 +92,14 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
                         *(*pperrors).add(i) = S_OK;
                     }
                 }
-                None => {
-                    tracing::debug!(method = "AddItems", item = %item_id, result = "invalid");
-                    // SAFETY: 同上；ptr::write 写零结果到未初始化槽 + INVALIDITEMID。
+                Err(hr) => {
+                    tracing::debug!(
+                        method = "AddItems",
+                        item = %item_id,
+                        result = "invalid",
+                        error = ?hr
+                    );
+                    // SAFETY: 同上；ptr::write 写零结果到未初始化槽 + per-item 错误。
                     unsafe {
                         std::ptr::write(
                             (*ppaddresults).add(i),
@@ -79,7 +112,7 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
                                 pBlob: core::ptr::null_mut(),
                             },
                         );
-                        *(*pperrors).add(i) = OPC_E_INVALIDITEMID;
+                        *(*pperrors).add(i) = hr;
                     }
                 }
             }
@@ -102,8 +135,8 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
             // SAFETY: pitemarray 含 dwcount 个 OPCITEMDEF；i < n。
             let def = unsafe { &*pitemarray.add(i) };
             let item_id = pwstr_to_string(def.szItemID);
-            match self.data_source.item_meta(&item_id) {
-                Some(meta) => {
+            match validate_item_def(&*self.data_source, def) {
+                Ok(meta) => {
                     // SAFETY: ppvalidationresults 由 prealloc 的 CoTaskMemAlloc 分配（未初始化裸内存）；
                     // i < n。ptr::write 不读/不 drop 旧值——对未初始化内存安全（OPCITEMRESULT 当前无
                     // Drop，但统一 ptr::write 防未来加字段引入 Drop 类 UB）。
@@ -126,8 +159,14 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
                         *(*pperrors).add(i) = S_OK;
                     }
                 }
-                None => {
-                    // SAFETY: 同上；ptr::write 写零结果到未初始化槽 + INVALIDITEMID。
+                Err(hr) => {
+                    tracing::debug!(
+                        method = "ValidateItems",
+                        item = %item_id,
+                        result = "invalid",
+                        error = ?hr
+                    );
+                    // SAFETY: 同上；ptr::write 写零结果到未初始化槽 + per-item 错误。
                     unsafe {
                         std::ptr::write(
                             (*ppvalidationresults).add(i),
@@ -140,7 +179,7 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
                                 pBlob: core::ptr::null_mut(),
                             },
                         );
-                        *(*pperrors).add(i) = OPC_E_INVALIDITEMID;
+                        *(*pperrors).add(i) = hr;
                     }
                 }
             }
@@ -162,7 +201,7 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
             let hr = if inner.items.remove(&h).is_some() {
                 S_OK
             } else {
-                E_INVALIDARG
+                OPC_E_INVALIDHANDLE
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
@@ -191,7 +230,7 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
                     entry.active = active;
                     S_OK
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
@@ -219,7 +258,7 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
                     entry.h_client = c;
                     S_OK
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
@@ -233,8 +272,8 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
     /// `SetDatatypes`：按 item 把请求的数据类型改为指定值。
     ///
     /// 本 server 的数据源不做类型转换（`DataSource::read` 返回 canonical 类型），因此只在
-    /// 「请求 0（VT_EMPTY，保持 canonical）」或「请求与 canonical 相同」时接受，否则逐项
-    /// 返回 `E_INVALIDARG`（规范允许 server 拒绝无法转换的请求）。
+    /// 「请求 0（VT_EMPTY，保持 canonical）」或「请求与 canonical 相同」时接受；需要转换
+    /// 的类型逐项返回 `OPC_E_BADTYPE`，未知 handle 返回 `OPC_E_INVALIDHANDLE`。
     fn SetDatatypes(
         &self,
         dwcount: u32,
@@ -251,8 +290,9 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
             let (h, requested) = unsafe { (*phserver.add(i), *prequesteddatatypes.add(i)) };
             let hr = match inner.items.get(&h) {
                 Some(entry) if requested == 0 || requested == entry.data_type.0 => S_OK,
-                // 未知 handle 或需要转换的类型：拒绝（数据源不做强制转换）。
-                Some(_) | None => E_INVALIDARG,
+                // 需要转换的类型：拒绝（数据源不做强制转换）。
+                Some(_) => OPC_E_BADTYPE,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {

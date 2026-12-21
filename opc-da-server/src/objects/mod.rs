@@ -17,13 +17,14 @@ pub(crate) mod connection_point;
 mod enumerators;
 mod group;
 pub(crate) mod item_properties;
+pub(crate) mod opc_error;
 pub(crate) mod public_groups;
 mod publisher;
 pub mod scheduler;
 mod server;
 
 pub use browse::StringEnum;
-pub use connection_point::ConnectionPoint;
+pub use connection_point::{ConnectionPoint, ConnectionPointContainerHandle};
 pub use enumerators::{ConnectionPointEnum, ItemAttributesEnum, ItemAttributesSnapshot};
 pub use group::GroupObj;
 pub use group::pwstr_to_string;

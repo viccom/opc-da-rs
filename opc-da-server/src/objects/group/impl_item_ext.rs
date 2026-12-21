@@ -6,12 +6,13 @@ use super::{
     GroupObj_Impl, HRESULT, IOPCItemDeadbandMgt_Impl, IOPCItemSamplingMgt_Impl, Result, S_OK,
     locked, prealloc_errors, require_in_ptr, size_of,
 };
+use crate::objects::opc_error::OPC_E_INVALIDHANDLE;
 
 impl IOPCItemDeadbandMgt_Impl for GroupObj_Impl {
     /// `SetItemDeadband`：设置 per-item deadband 百分比（覆盖 group 级 `percent_deadband`）。
     ///
-    /// 百分比钳到 `[0, 100]`（规范外的值按端点处理，不报错）；未知 handle 返回
-    /// `E_INVALIDARG`。生效点是调度器的推送过滤（见 `scheduler::push_one`）。
+    /// 百分比钳到 `[0, 100]`（规范外的值按端点处理）；NaN 返回 `E_INVALIDARG`；未知
+    /// handle 返回 `OPC_E_INVALIDHANDLE`。生效点是调度器的推送过滤（见 `scheduler::push_one`）。
     fn SetItemDeadband(
         &self,
         dwcount: u32,
@@ -36,7 +37,7 @@ impl IOPCItemDeadbandMgt_Impl for GroupObj_Impl {
                         S_OK
                     }
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
@@ -109,7 +110,7 @@ impl IOPCItemDeadbandMgt_Impl for GroupObj_Impl {
                     }
                     None => {
                         *(*pppercentdeadband).add(i) = group_pct;
-                        *(*pperrors).add(i) = E_INVALIDARG;
+                        *(*pperrors).add(i) = OPC_E_INVALIDHANDLE;
                     }
                 }
             }
@@ -136,7 +137,7 @@ impl IOPCItemDeadbandMgt_Impl for GroupObj_Impl {
                     entry.deadband = None;
                     S_OK
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
@@ -151,8 +152,8 @@ impl IOPCItemDeadbandMgt_Impl for GroupObj_Impl {
 impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
     /// `SetItemSamplingRate`：设置 per-item 采样率（ms），返回 server 采纳值（逐项数组）。
     ///
-    /// `0` 表示"沿用 group 的 update_rate"（存为 `None`）。调度器推送时按该间隔跳过未到期
-    /// 的 tick（见 `scheduler::push_one`）。未知 handle 返回 `E_INVALIDARG`。
+    /// `0` 表示"沿用 group 的 update_rate"（存为 `None`）。非 0 请求会钳到不低于 group
+    /// update_rate（调度器最快只能按 group tick 评估）；未知 handle 返回 `OPC_E_INVALIDHANDLE`。
     fn SetItemSamplingRate(
         &self,
         dwcount: u32,
@@ -202,15 +203,22 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
         }
         tracing::debug!(method = "SetItemSamplingRate", count = n);
         let mut inner = locked(&self.inner);
+        let group_rate = inner.update_rate_ms().max(1);
         for i in 0..n {
             // SAFETY: phserver / pdwrequestedsamplingrate 各含 dwcount 项；out 数组各 n 槽；i < n。
             let (h, requested) = unsafe { (*phserver.add(i), *pdwrequestedsamplingrate.add(i)) };
             let hr = match inner.items.get_mut(&h) {
                 Some(entry) => {
-                    entry.sampling_rate_ms = (requested != 0).then_some(requested);
+                    // 服务器实际能力受 group tick 约束：请求快于 group 周期时修订为 group 周期。
+                    let revised = if requested == 0 {
+                        0
+                    } else {
+                        requested.max(group_rate)
+                    };
+                    entry.sampling_rate_ms = (revised != 0).then_some(revised);
                     // SAFETY: out 数组含 n 槽；i < n。
                     unsafe {
-                        *(*ppdwrevisedsamplingrate).add(i) = requested;
+                        *(*ppdwrevisedsamplingrate).add(i) = revised;
                     }
                     S_OK
                 }
@@ -219,7 +227,7 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
                     unsafe {
                         *(*ppdwrevisedsamplingrate).add(i) = 0;
                     }
-                    E_INVALIDARG
+                    OPC_E_INVALIDHANDLE
                 }
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
@@ -287,7 +295,7 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
                     }
                     None => {
                         *(*ppdwsamplingrate).add(i) = 0;
-                        *(*pperrors).add(i) = E_INVALIDARG;
+                        *(*pperrors).add(i) = OPC_E_INVALIDHANDLE;
                     }
                 }
             }
@@ -314,7 +322,7 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
                     entry.sampling_rate_ms = None;
                     S_OK
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
@@ -348,7 +356,7 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
                     entry.buffer_enabled = enable;
                     S_OK
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
@@ -415,7 +423,7 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
                     }
                     None => {
                         *(*ppbenable).add(i) = BOOL::from(false);
-                        *(*pperrors).add(i) = E_INVALIDARG;
+                        *(*pperrors).add(i) = OPC_E_INVALIDHANDLE;
                     }
                 }
             }

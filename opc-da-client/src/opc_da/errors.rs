@@ -84,12 +84,14 @@ pub fn friendly_hresult_hint(hr: HRESULT) -> Option<&'static str> {
         0x800706F4 => Some("COM marshalling error — try restarting the OPC server"),
         0x80040154 => Some("Server is not registered on this machine"),
         0x80004003 => Some("Invalid pointer (E_POINTER)"),
-        0xC0040004 => Some("Server rejected write — the item may be read-only (OPC_E_BADRIGHTS)"),
-        0xC0040006 => {
+        0xC0040001 => Some("The value of the handle is invalid (OPC_E_INVALIDHANDLE)"),
+        0xC0040004 => {
             Some("Data type mismatch — server cannot convert the written value (OPC_E_BADTYPE)")
         }
+        0xC0040006 => Some("Server rejected write — the item may be read-only (OPC_E_BADRIGHTS)"),
         0xC0040007 => Some("Item ID not found in server address space (OPC_E_UNKNOWNITEMID)"),
         0xC0040008 => Some("Item ID syntax is invalid for this server (OPC_E_INVALIDITEMID)"),
+        0xC0040403 => Some("Invalid browse continuation point (OPC_E_INVALIDCONTINUATIONPOINT)"),
         _ => None,
     }
 }

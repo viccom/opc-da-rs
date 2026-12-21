@@ -9,7 +9,7 @@
 //! `SetClientHandles` / `SetDatatypes` / `CreateEnumerator`，负责 item 注册表
 //!（[`GroupInner`]）、DataSource 元数据与 COM 内存管理。
 //! `IOPCSyncIO`：`Read`（DataSource::read → OPCITEMSTATE[]{hClient,ft,quality,vDataValue}）
-//! 与 `Write`（VARIANT → DataSource::write）；未知 handle 返回 `E_INVALIDARG`。
+//! 与 `Write`（VARIANT → DataSource::write）；未知 handle 返回 `OPC_E_INVALIDHANDLE`。
 //! `IOPCGroupStateMgt`：`GetState`（读 group state + name wide）/ `SetState`（null=不改；
 //! 改 `update_rate` 会同步重新注册调度桶）/ `SetName` / `CloneGroup`。
 //! `IOPCGroupStateMgt2`：`SetKeepAlive` / `GetKeepAlive`（keep-alive 间隔，0 = 禁用）；
@@ -55,10 +55,10 @@ use opc_da_client::bindings::da::{
 };
 
 use crate::data_source::DataSource;
-use crate::objects::ConnectionPoint;
 use crate::objects::enumerators::{
     ConnectionPointEnum, ItemAttributesEnum, ItemAttributesSnapshot,
 };
+use crate::objects::{ConnectionPoint, ConnectionPointContainerHandle};
 
 /// OPC item 访问权限掩码（OPC DA 规范 §2.3）。
 const OPC_READABLE: u32 = 0x1;
@@ -67,9 +67,10 @@ const OPC_WRITEABLE: u32 = 0x2;
 /// 服务端最小更新周期（ms）。`AddGroup` 与 `SetState` 都按此下限修订请求值。
 pub const MIN_UPDATE_RATE_MS: u32 = 100;
 
-/// OPC DA 错误码：item ID 不存在（`OPC_BASE=0xC0040000` + 7）。bindings 未导出，按规范值定义。
-#[allow(clippy::cast_possible_wrap)] // HRESULT 失败码用负 i32 表示（COM 约定）
-const OPC_E_INVALIDITEMID: HRESULT = HRESULT(0xC004_0007u32 as i32);
+/// group 级 deadband 百分比规整：钳到 `[0, 100]`；NaN 视为非法（返回 `None`）。
+pub fn clamp_deadband_pct(pct: f32) -> Option<f32> {
+    (!pct.is_nan()).then(|| pct.clamp(0.0, 100.0))
+}
 
 /// AsyncIO2 事务表条目：`(cancel_id, items 快照)`。
 type AsyncTxn = (u32, Vec<(u32, Arc<str>)>);
@@ -89,6 +90,22 @@ struct PendingWrite {
 
 /// 写事务表：`client dwTransactionID → PendingWrite`。
 type PendingWriteTable = Arc<Mutex<HashMap<u32, PendingWrite>>>;
+
+/// `CloneGroup` 产物登记到创建方 `ServerObj` 的信息。
+///
+/// `GroupObj` 不持有 server 的强引用（避免环）；创建方在 `AddGroup` 时注入一个注册回调，
+/// `CloneGroup` 完成 QI 后把 clone 交给回调，使其进入 server 的 group 表（可枚举/按名查找/
+/// RemoveGroup/计入 GetStatus）。
+pub struct ClonedGroupRegistration {
+    pub name: String,
+    pub h_server_group: u32,
+    pub sched_key: u32,
+    pub inner: Arc<Mutex<GroupInner>>,
+    pub unk: IUnknown,
+}
+
+/// clone 注册回调（创建方 `ServerObj` 注入；无回调时 clone 保持独立/不可 server 管理）。
+pub type CloneRegistrar = Arc<dyn Fn(ClonedGroupRegistration) + Send + Sync>;
 
 /// 异步操作进行中（`AsyncIO2::Read` 的 `ppErrors` 填此值）。windows-rs 未导出，按标准值定义。
 #[allow(clippy::cast_possible_wrap)] // HRESULT 失败码用负 i32 表示（COM 约定）
@@ -257,6 +274,8 @@ pub struct GroupObj {
     /// COM 对象，refcount 由 COM 自管）。`FindConnectionPoint(IOPCDataCallback)` 返回它的
     /// clone（AddRef）。
     pub(crate) data_cp: IConnectionPoint,
+    /// `data_cp` 的 container 弱引用槽（构造后回填，供 `GetConnectionPointContainer` 反向查询）。
+    data_cp_container: ConnectionPointContainerHandle,
     /// 订阅表共享句柄（`data_cp` 内部 sinks 的 `Arc`，`cookie → GIT cookie`）。`Refresh2` /
     /// scheduler 推送经 `publisher::typed_sinks` → GIT 取 proxy 调 `OnDataChange`——免 STA
     /// client sink 跨线程 `RPC_E_WRONG_THREAD`（0x8001010E）。
@@ -272,6 +291,8 @@ pub struct GroupObj {
     /// scheduler GroupKey（[`NEXT_SCHED_KEY`] 分配，进程内唯一）。不能复用 client 的
     /// `h_server_group`——跨 ServerObj 重复，注销时误删他人 job。
     sched_key: u32,
+    /// clone 注册回调（`AddGroup` 由创建方注入；测试直接构造时为空）。
+    clone_registrar: Option<CloneRegistrar>,
 }
 
 impl GroupObj {
@@ -306,10 +327,10 @@ impl GroupObj {
             keep_alive: 0,
             enabled: true,
         }));
-        // data_cp 未 attach container（见 ConnectionPoint::GetConnectionPointContainer 注释）。
         // sinks_arc 共享给 scheduler（推送免 QI 取 sink 快照，见 publisher::typed_sinks）。
         let cp = ConnectionPoint::<IOPCDataCallback>::new();
         let data_sinks = cp.sinks_arc();
+        let data_cp_container = cp.container_handle();
         let data_cp: IConnectionPoint = cp.into();
         // 注册全局推送调度器（替代旧 per-group spawn；Scheduler 未 init 时 global() 返
         // None 跳过——兼容单测）。GroupKey 用全局唯一 sched_key——h_server_group 跨
@@ -328,12 +349,19 @@ impl GroupObj {
             inner,
             data_source,
             data_cp,
+            data_cp_container,
             data_sinks,
             txns: Arc::new(Mutex::new(HashMap::new())),
             pending_writes: Arc::new(Mutex::new(HashMap::new())),
             next_cancel_id: AtomicU32::new(1),
             sched_key,
+            clone_registrar: None,
         }
+    }
+
+    /// 注入 clone 注册回调（`ServerObj::AddGroup` 调；测试直接构造时无需）。
+    pub(crate) fn set_clone_registrar(&mut self, registrar: CloneRegistrar) {
+        self.clone_registrar = Some(registrar);
     }
 
     /// 把新的 `update_rate` 同步给调度器（`SetState` 改周期时调）。
@@ -354,6 +382,12 @@ impl GroupObj {
     /// 共享的内部状态句柄（`ServerObj` 用于按实时名字查找与带宽估算）。
     pub(crate) fn inner_arc(&self) -> Arc<Mutex<GroupInner>> {
         Arc::clone(&self.inner)
+    }
+
+    /// `data_cp` 的 container 弱引用槽句柄（`AddGroup`/`CloneGroup` 在 group 转成
+    /// `IConnectionPointContainer` 后回填）。
+    pub(crate) fn data_cp_container_handle(&self) -> ConnectionPointContainerHandle {
+        self.data_cp_container.clone()
     }
 
     /// 异步写公共尾部（`IOPCAsyncIO2::Write` 与 `IOPCAsyncIO3::WriteVQT` 共用）。

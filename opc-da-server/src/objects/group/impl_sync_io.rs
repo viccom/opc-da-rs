@@ -2,10 +2,11 @@
 //! （ReadMaxAge / WriteVQT）。
 
 use super::{
-    Arc, E_INVALIDARG, FILETIME, GroupObj_Impl, HRESULT, IOPCSyncIO_Impl, IOPCSyncIO2_Impl,
-    OPC_QUALITY_BAD, Result, S_OK, VARIANT, locked, prealloc_errors, prealloc_item_states,
-    prealloc_read_max_age, require_in_ptr, tagOPCDATASOURCE, tagOPCITEMSTATE, tagOPCITEMVQT,
+    Arc, FILETIME, GroupObj_Impl, HRESULT, IOPCSyncIO_Impl, IOPCSyncIO2_Impl, OPC_QUALITY_BAD,
+    Result, S_OK, VARIANT, locked, prealloc_errors, prealloc_item_states, prealloc_read_max_age,
+    require_in_ptr, tagOPCDATASOURCE, tagOPCITEMSTATE, tagOPCITEMVQT,
 };
+use crate::objects::opc_error::{OPC_E_INVALIDHANDLE, map_write_error};
 
 impl IOPCSyncIO_Impl for GroupObj_Impl {
     fn Read(
@@ -58,9 +59,9 @@ impl IOPCSyncIO_Impl for GroupObj_Impl {
                         *(*pperrors).add(i) = S_OK;
                     }
                     None => {
-                        // 未知 handle：空 ITEMSTATE（vDataValue=VT_EMPTY）+ E_INVALIDARG。
+                        // 未知 handle：空 ITEMSTATE（vDataValue=VT_EMPTY）+ OPC_E_INVALIDHANDLE。
                         std::ptr::write((*ppitemvalues).add(i), tagOPCITEMSTATE::default());
-                        *(*pperrors).add(i) = E_INVALIDARG;
+                        *(*pperrors).add(i) = OPC_E_INVALIDHANDLE;
                     }
                 }
             }
@@ -92,9 +93,9 @@ impl IOPCSyncIO_Impl for GroupObj_Impl {
                 Some(item_id) => {
                     // SAFETY: pitemvalues 含 dwcount 个 VARIANT（调用方保证）；i < n。
                     let v = unsafe { &*pitemvalues.add(i) };
-                    self.data_source.write(&item_id, v)
+                    map_write_error(self.data_source.write(&item_id, v))
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
@@ -155,11 +156,11 @@ impl IOPCSyncIO2_Impl for GroupObj_Impl {
                         *(*pperrors).add(i) = S_OK;
                     }
                     None => {
-                        // 未知 handle：空值 + BAD 质量 + 零时间戳 + E_INVALIDARG。
+                        // 未知 handle：空值 + BAD 质量 + 零时间戳 + OPC_E_INVALIDHANDLE。
                         std::ptr::write((*ppvvalues).add(i), VARIANT::default());
                         *(*ppwqualities).add(i) = OPC_QUALITY_BAD;
                         *(*ppfttimestamps).add(i) = FILETIME::default();
-                        *(*pperrors).add(i) = E_INVALIDARG;
+                        *(*pperrors).add(i) = OPC_E_INVALIDHANDLE;
                     }
                 }
             }
@@ -198,11 +199,11 @@ impl IOPCSyncIO2_Impl for GroupObj_Impl {
                     self.data_source
                         .write_vqt(&item_id, &vqt.vDataValue, quality, timestamp)
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             // SAFETY: pperrors 含 n 个槽；i < n。
             unsafe {
-                *(*pperrors).add(i) = hr;
+                *(*pperrors).add(i) = map_write_error(hr);
             }
         }
         Ok(())

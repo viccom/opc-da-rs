@@ -2,12 +2,14 @@
 //! CloneGroup）、`IOPCGroupStateMgt2`（SetKeepAlive / GetKeepAlive）、
 //! `IOPCPublicGroupStateMgt`（GetState / MoveToPublic）。
 
+use windows::Win32::System::Com::IConnectionPointContainer;
+
 use super::{
-    Arc, BOOL, ClonedItem, CoTaskMemAlloc, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY,
-    E_POINTER, Error, GUID, GroupObj, GroupObj_Impl, IOPCGroupStateMgt_Impl,
-    IOPCGroupStateMgt2_Impl, IOPCPublicGroupStateMgt_Impl, IUnknown, Interface, ItemEntry,
-    MIN_UPDATE_RATE_MS, NEXT_CLONE_HANDLE, Ordering, PCWSTR, PWSTR, Result, S_OK, locked,
-    pwstr_to_string,
+    Arc, BOOL, ClonedGroupRegistration, ClonedItem, CoTaskMemAlloc, E_FAIL, E_INVALIDARG,
+    E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, Error, GUID, GroupObj, GroupObj_Impl,
+    IOPCGroupStateMgt_Impl, IOPCGroupStateMgt2_Impl, IOPCPublicGroupStateMgt_Impl, IUnknown,
+    Interface, ItemEntry, MIN_UPDATE_RATE_MS, NEXT_CLONE_HANDLE, Ordering, PCWSTR, PWSTR, Result,
+    S_OK, clamp_deadband_pct, locked, pwstr_to_string,
 };
 
 impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
@@ -77,6 +79,11 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
         phclientgroup: *const u32,
     ) -> Result<()> {
         // 各 in 指针 null = 不改该字段（OPC DA 语义）。as_ref() null → None。
+        // 先校验 deadband（NaN 非法）再取锁/改字段：避免部分字段已更新后才报错。
+        let deadband = match unsafe { ppercentdeadband.as_ref().copied() } {
+            Some(pct) => Some(clamp_deadband_pct(pct).ok_or_else(|| Error::from(E_INVALIDARG))?),
+            None => None,
+        };
         let (revised, rate_changed) = {
             let mut inner = locked(&self.inner);
             let old_rate = inner.update_rate;
@@ -93,7 +100,7 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
                 if let Some(&tb) = ptimebias.as_ref() {
                     inner.time_bias = tb;
                 }
-                if let Some(&pd) = ppercentdeadband.as_ref() {
+                if let Some(pd) = deadband {
                     inner.percent_deadband = pd;
                 }
                 if let Some(&lc) = plcid.as_ref() {
@@ -136,17 +143,16 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
     /// `CloneGroup`：按本 group 的 state + items 复制出一个独立 group。
     ///
     /// 新 group 有自己的调度任务与推送 sink 表，item 的 `last_pushed` 一并复制（首次推送
-    /// 行为与原 group 一致）。
-    ///
-    /// **已知偏差**：新 group 不登记到 `ServerObj` 的 group 表（`GroupObj` 无 server 反向
-    /// 引用），因此不出现在 `GetStatus::dwGroupCount` / `GetGroupByName` /
-    /// `CreateGroupEnumerator` 中，也不能用 `IOPCServer::RemoveGroup` 删除——client 释放
-    /// 接口后由 `Drop` 回收（退订调度 + 撤销 GIT cookie）。
+    /// 行为与原 group 一致）。若本 group 由 `AddGroup` 创建（持有 server 注册回调），clone
+    /// 也会登记到创建方 `ServerObj`：出现在 `GetStatus::dwGroupCount` / `GetGroupByName` /
+    /// `CreateGroupEnumerator` 中，并可用 `IOPCServer::RemoveGroup` 删除。
+    #[allow(clippy::too_many_lines)] // COM 生命周期：snapshot → 建 clone → attach → QI → 登记
     fn CloneGroup(&self, szname: &PCWSTR, riid: *const GUID) -> Result<IUnknown> {
         if riid.is_null() {
             return Err(Error::from(E_POINTER));
         }
         let name = pwstr_to_string(PWSTR(szname.as_ptr().cast_mut()));
+        let registrar = self.clone_registrar.clone();
         // 快照源 group state + items（两次短锁，之间无外部调用）。
         let (active, rate, time_bias, deadband, locale, h_client, keep_alive, enabled) = {
             let inner = locked(&self.inner);
@@ -180,7 +186,7 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
                 .collect()
         };
         let h_server = NEXT_CLONE_HANDLE.fetch_add(1, Ordering::Relaxed);
-        let cloned = GroupObj::new(
+        let mut cloned = GroupObj::new(
             Arc::clone(&self.data_source),
             name.clone(),
             active,
@@ -191,6 +197,9 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
             h_client,
             h_server,
         );
+        if let Some(reg) = registrar.as_ref() {
+            cloned.set_clone_registrar(Arc::clone(reg));
+        }
         {
             let mut inner = locked(&cloned.inner);
             inner.keep_alive = keep_alive;
@@ -219,12 +228,29 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
             h_server_group = h_server,
             item_count = locked(&cloned.inner).items.len()
         );
+        let cloned_handle = cloned.data_cp_container_handle();
+        let cloned_sched_key = cloned.sched_key();
+        let cloned_inner = cloned.inner_arc();
         let unknown: IUnknown = cloned.into();
+        // clone 已转为 COM 对象：回填 data_cp 的 container 弱引用。
+        if let Ok(container) = unknown.cast::<IConnectionPointContainer>() {
+            cloned_handle.attach(&container);
+        }
         let mut raw: *mut core::ffi::c_void = core::ptr::null_mut();
         // SAFETY: riid 非空（上面校验）；query 成功填 raw + AddRef。
         let hr = unsafe { unknown.query(riid, &raw mut raw) };
         if hr != S_OK || raw.is_null() {
             return Err(Error::from(E_NOINTERFACE));
+        }
+        // QI 成功后才登记 clone（失败则 server 不应看到半成品 group）。
+        if let Some(reg) = registrar {
+            reg(ClonedGroupRegistration {
+                name,
+                h_server_group: h_server,
+                sched_key: cloned_sched_key,
+                inner: cloned_inner,
+                unk: unknown,
+            });
         }
         // SAFETY: query 成功返回 AddRef 过的接口指针。
         Ok(unsafe { IUnknown::from_raw(raw) })

@@ -484,7 +484,7 @@ mod tests {
         };
         assert_eq!(
             friendly_com_hint(&err),
-            Some("Server rejected write — the item may be read-only (OPC_E_BADRIGHTS)"),
+            Some("Data type mismatch — server cannot convert the written value (OPC_E_BADTYPE)"),
         );
 
         let err = OpcError::Com {
@@ -494,7 +494,7 @@ mod tests {
         };
         assert_eq!(
             friendly_com_hint(&err),
-            Some("Data type mismatch — server cannot convert the written value (OPC_E_BADTYPE)"),
+            Some("Server rejected write — the item may be read-only (OPC_E_BADRIGHTS)"),
         );
 
         let err = OpcError::Com {

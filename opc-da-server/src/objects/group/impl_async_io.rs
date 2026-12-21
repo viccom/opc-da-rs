@@ -7,6 +7,7 @@ use super::{
     VARIANT, async_read_worker, async_refresh_worker, locked, prealloc_errors, require_in_ptr,
     size_of, tagOPCDATASOURCE, tagOPCITEMVQT,
 };
+use crate::objects::opc_error::{OPC_E_INVALIDHANDLE, map_write_error};
 
 impl IOPCAsyncIO2_Impl for GroupObj_Impl {
     /// `AsyncIO2::Read`：异步读（后台线程读全部 → GIT 取 sink → `OnReadComplete` 回调）。
@@ -54,7 +55,7 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
         // SAFETY: pperrors 非空（上面校验）；写分配的数组基址（所有权交 client）。
         unsafe { *pperrors = errors_ptr };
         // 快照已知 handle 的 frames + 填 per-item pperrors：已知 handle = E_PENDING（异步进行
-        // 中），未知 = E_INVALIDARG（OPC DA v2 §4.13：server 不为该项发起读取）。frames 只含
+        // 中），未知 = OPC_E_INVALIDHANDLE（OPC DA v2 §4.13：server 不为该项发起读取）。frames 只含
         // 已知（OnReadComplete 回调只含已知项）。
         let mut frames: Vec<(u32, Arc<str>)> = Vec::with_capacity(n);
         {
@@ -69,13 +70,13 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
                         frames.push((e.h_client, Arc::clone(&e.item_id)));
                     }
                     None => {
-                        unsafe { *errors_ptr.add(i) = E_INVALIDARG };
+                        unsafe { *errors_ptr.add(i) = OPC_E_INVALIDHANDLE };
                     }
                 }
             }
         }
         if frames.is_empty() {
-            // 全未知 handle：per-item E_INVALIDARG 已填，返回 S_OK（per-item 错误告知 client，
+            // 全未知 handle：per-item OPC_E_INVALIDHANDLE 已填，返回 S_OK（per-item 错误告知 client，
             // client 不等回调）。pdwcancelid=0（无有效事务）。pperrors 已交 client，不泄漏。
             // SAFETY: pdwcancelid 非空（上面校验）。
             unsafe { *pdwcancelid = 0 };
@@ -159,9 +160,9 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
                 Some(item_id) => {
                     // SAFETY: pitemvalues 含 dwcount 个 VARIANT（上面已判非 null）；i < n。
                     let v = unsafe { &*pitemvalues.add(i) };
-                    self.data_source.write(&item_id, v)
+                    map_write_error(self.data_source.write(&item_id, v))
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             hclients.push(h_client);
             errors.push(hr);
@@ -173,8 +174,8 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
     /// `Refresh2`：异步全量刷新（绕过 deadband）。
     ///
     /// 登记事务（`txns`，与 `Read` 共用表，key 是 client 的 `dwTransactionID`）后由后台
-    /// worker 读全部 active item 并投递 `OnDataChange(trans_id, ...)`；返回的 cancel id 可被
-    /// `Cancel2` 取消（抢到事务则不再投递回调、改发 `OnCancelComplete`）。
+    /// worker 读全部 active item 并投递 `OnDataChange(trans_id, ...)`（无 active item 时也投递
+    /// `count=0`）；返回的 cancel id 可被 `Cancel2` 取消。
     ///
     /// `dwSource`（CACHE/DEVICE）忽略：数据源无缓存之分。
     fn Refresh2(&self, _dwsource: tagOPCDATASOURCE, dwtransactionid: u32) -> Result<u32> {
@@ -188,9 +189,8 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
             inner.snapshot_active_for_publish()
         };
         let cancel_id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
-        if frames.is_empty() {
-            return Ok(cancel_id);
-        }
+        // 即使没有 active item 也登记事务并起 worker：Refresh2 契约要求最终回调
+        // OnDataChange（count=0），client 据此判定刷新完成；Cancel2 仍可抢占。
         locked(&self.txns).insert(dwtransactionid, (cancel_id, frames));
         async_refresh_worker(
             Arc::clone(&self.data_source),
@@ -338,10 +338,10 @@ impl IOPCAsyncIO3_Impl for GroupObj_Impl {
                     self.data_source
                         .write_vqt(&item_id, &vqt.vDataValue, quality, timestamp)
                 }
-                None => E_INVALIDARG,
+                None => OPC_E_INVALIDHANDLE,
             };
             hclients.push(h_client);
-            errors.push(hr);
+            errors.push(map_write_error(hr));
         }
         self.finish_async_write(hclients, errors, dwtransactionid, pdwcancelid, pperrors);
         Ok(())

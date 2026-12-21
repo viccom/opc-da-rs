@@ -76,6 +76,23 @@ fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 连接点所属 container 的弱引用槽（`Arc` 共享给 owner 在对象构造完成后注入）。
+type ContainerSlot = Arc<Mutex<Option<Weak<IConnectionPointContainer>>>>;
+
+/// 连接点 container 句柄——可在 `ConnectionPoint` 转成 `IConnectionPoint` 之后继续注入
+/// owner 的弱引用（两阶段构造：owner 先持有 cp，再把自身 `IConnectionPointContainer` 回填）。
+#[derive(Clone)]
+pub struct ConnectionPointContainerHandle(ContainerSlot);
+
+impl ConnectionPointContainerHandle {
+    /// 注入所属可连接对象的弱引用；失败（container 不支持弱引用）静默忽略。
+    pub fn attach(&self, container: &IConnectionPointContainer) {
+        if let Ok(weak) = container.downgrade() {
+            *locked(&self.0) = Some(weak);
+        }
+    }
+}
+
 /// 通用 COM 连接点——维护某 sink 接口 `T`（如 `IOPCShutdown` / `IOPCDataCallback`）
 /// 的订阅表：`cookie -> sink`。
 ///
@@ -103,8 +120,8 @@ where
     _phantom: PhantomData<T>,
     /// 下一个 cookie 值（从 1 递增；0 为保留的"无效"哨兵）。
     next_cookie: AtomicU32,
-    /// 所属可连接对象的弱引用（`attach_container` 注入）。
-    container: Mutex<Option<Weak<IConnectionPointContainer>>>,
+    /// 所属可连接对象的弱引用（`attach_container` / 两阶段构造回填）。
+    container: ContainerSlot,
 }
 
 impl<T> ConnectionPoint<T>
@@ -117,9 +134,15 @@ where
         Self {
             sinks: Arc::new(Mutex::new(HashMap::new())),
             next_cookie: AtomicU32::new(1),
-            container: Mutex::new(None),
+            container: Arc::new(Mutex::new(None)),
             _phantom: PhantomData,
         }
+    }
+
+    /// 连接点 container 弱引用槽的句柄（owner 构造完成、转成 COM 接口后回填用）。
+    #[must_use]
+    pub fn container_handle(&self) -> ConnectionPointContainerHandle {
+        ConnectionPointContainerHandle(Arc::clone(&self.container))
     }
 
     /// 注入所属可连接对象的弱引用（由 Server/Group 构造后立即调用）。
@@ -127,9 +150,7 @@ where
     /// 失败（container 不支持弱引用）静默忽略——届时 `GetConnectionPointContainer`
     /// 返回 [`E_POINTER`]。
     pub fn attach_container(&self, container: &IConnectionPointContainer) {
-        if let Ok(weak) = container.downgrade() {
-            *locked(&self.container) = Some(weak);
-        }
+        self.container_handle().attach(container);
     }
 
     /// 当前订阅数（用于测试与状态上报）。
@@ -176,12 +197,10 @@ where
         Ok(<T as Interface>::IID)
     }
 
-    // 注：container 弱引用经 `attach_container` 注入；当前 ServerObj/GroupObj 构造 cp 后未调
-    // attach_container（字段已是 `IConnectionPoint` 接口类型，取不回 `ConnectionPoint<T>` 具体
-    // 类型），故本方法恒返 `E_POINTER`。本 workspace client 走 forward 方向（container→cp），
-    // 不反向调此方法，影响为零；需 strictness 时改两阶段构造接线。
+    // 注：container 弱引用经两阶段构造注入：owner（ServerObj/GroupObj）在构造完成并转成
+    // `IConnectionPointContainer` 后，用 `ConnectionPointContainerHandle::attach` 回填。
     fn GetConnectionPointContainer(&self) -> Result<IConnectionPointContainer> {
-        let guard = locked(&self.container);
+        let guard = locked(self.container.as_ref());
         match guard.as_ref().and_then(Weak::upgrade) {
             // upgrade 返回同一对象的强引用（AddRef），指针与原 container 相同。
             Some(container) => Ok(container),

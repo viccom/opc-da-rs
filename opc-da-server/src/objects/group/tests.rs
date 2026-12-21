@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::data_source::{OPC_QUALITY_GOOD, SimDataSource};
+use crate::objects::opc_error::{
+    OPC_E_BADRIGHTS, OPC_E_BADTYPE, OPC_E_INVALIDHANDLE, OPC_E_UNKNOWNITEMID, OPC_E_UNKNOWNPATH,
+};
 use opc_da_client::bindings::comn::IOPCShutdown;
 use opc_da_client::bindings::da::{
     IOPCAsyncIO2, IOPCDataCallback, IOPCDataCallback_Impl, IOPCItemMgt, IOPCSyncIO, OPC_DS_DEVICE,
@@ -67,7 +70,47 @@ fn add_items_valid_returns_handle() {
     }
 }
 
-/// AddItems 核心：未知 item 拒收（OPC_E_INVALIDITEMID）。
+/// AddItems/ValidateItems：requested data type 需转换、access path、blob 均显式拒绝。
+#[test]
+fn add_items_rejects_unsupported_def_fields() {
+    let g = new_group();
+    let id = wide("Random.Int4");
+    let path = wide("some.path");
+    let mut bad_type = make_def(&id, 1, true);
+    bad_type.vtRequestedDataType = VT_R8.0;
+    let mut bad_path = make_def(&id, 2, true);
+    bad_path.szAccessPath = PWSTR(path.as_ptr().cast_mut());
+    let mut bad_blob = make_def(&id, 3, true);
+    bad_blob.dwBlobSize = 1;
+    let defs = [bad_type, bad_path, bad_blob];
+    let mut results: *mut tagOPCITEMRESULT = core::ptr::null_mut();
+    let mut errors: *mut HRESULT = core::ptr::null_mut();
+    // SAFETY: g 同进程；defs/out 指针有效（path 在调用期间存活）。
+    unsafe {
+        g.AddItems(3, defs.as_ptr(), &raw mut results, &raw mut errors)
+            .expect("AddItems");
+        assert_eq!(*errors, OPC_E_BADTYPE);
+        assert_eq!(*errors.add(1), OPC_E_UNKNOWNPATH);
+        assert_eq!(*errors.add(2), E_INVALIDARG);
+        for i in 0..3 {
+            assert_eq!((*results.add(i)).hServer, 0, "拒绝项不应分配 handle");
+        }
+        CoTaskMemFree(Some(results.cast()));
+        CoTaskMemFree(Some(errors.cast()));
+
+        let mut vresults: *mut tagOPCITEMRESULT = core::ptr::null_mut();
+        let mut verrors: *mut HRESULT = core::ptr::null_mut();
+        g.ValidateItems(3, defs.as_ptr(), true, &raw mut vresults, &raw mut verrors)
+            .expect("ValidateItems");
+        assert_eq!(*verrors, OPC_E_BADTYPE);
+        assert_eq!(*verrors.add(1), OPC_E_UNKNOWNPATH);
+        assert_eq!(*verrors.add(2), E_INVALIDARG);
+        CoTaskMemFree(Some(vresults.cast()));
+        CoTaskMemFree(Some(verrors.cast()));
+    }
+}
+
+/// AddItems 核心：未知 item 拒收（OPC_E_UNKNOWNITEMID）。
 #[test]
 fn add_items_unknown_rejected() {
     let g = new_group();
@@ -82,7 +125,7 @@ fn add_items_unknown_rejected() {
     }
     // SAFETY: AddItems 写入 errors[0]（即使 item 无效）。
     unsafe {
-        assert_eq!(*errors, OPC_E_INVALIDITEMID, "未知 item 应 INVALIDITEMID");
+        assert_eq!(*errors, OPC_E_UNKNOWNITEMID, "未知 item 应 UNKNOWNITEMID");
         CoTaskMemFree(Some(results.cast()));
         CoTaskMemFree(Some(errors.cast()));
     }
@@ -150,7 +193,7 @@ fn multi_interface_qi_succeeds() {
     assert!(obj.cast::<IConnectionPointContainer>().is_ok());
 }
 
-/// RemoveItems 核心：已注册 item 可移除（S_OK），再移除同 handle 失败（E_INVALIDARG）。
+/// RemoveItems 核心：已注册 item 可移除（S_OK），再移除同 handle 失败（OPC_E_INVALIDHANDLE）。
 #[test]
 fn remove_items_after_add() {
     let g = new_group();
@@ -174,11 +217,14 @@ fn remove_items_after_add() {
         assert_eq!(*errs1, S_OK, "已注册 item 移除应 S_OK");
         CoTaskMemFree(Some(errs1.cast()));
 
-        // 再移除同 handle：E_INVALIDARG（已不存在）。
+        // 再移除同 handle：OPC_E_INVALIDHANDLE（已不存在）。
         let mut errs2: *mut HRESULT = core::ptr::null_mut();
         g.RemoveItems(1, handles.as_ptr(), &raw mut errs2)
             .expect("RemoveItems 2");
-        assert_eq!(*errs2, E_INVALIDARG, "已移除 item 再移除应 E_INVALIDARG");
+        assert_eq!(
+            *errs2, OPC_E_INVALIDHANDLE,
+            "已移除 item 再移除应 INVALIDHANDLE"
+        );
         CoTaskMemFree(Some(errs2.cast()));
     }
 }
@@ -209,7 +255,10 @@ fn set_active_state_toggles() {
         let mut errs_bad: *mut HRESULT = core::ptr::null_mut();
         g.SetActiveState(1, [9999u32].as_ptr(), true, &raw mut errs_bad)
             .expect("SetActiveState bad");
-        assert_eq!(*errs_bad, E_INVALIDARG, "未知 handle 应 E_INVALIDARG");
+        assert_eq!(
+            *errs_bad, OPC_E_INVALIDHANDLE,
+            "未知 handle 应 INVALIDHANDLE"
+        );
         CoTaskMemFree(Some(errs_bad.cast()));
     }
 }
@@ -304,7 +353,7 @@ fn sync_read_returns_value_quality_and_client_handle() {
     }
 }
 
-/// `IOPCSyncIO::Read` 核心：未知 handle 返回 E_INVALIDARG（不 panic）。
+/// `IOPCSyncIO::Read` 核心：未知 handle 返回 OPC_E_INVALIDHANDLE（不 panic）。
 #[test]
 fn sync_read_unknown_handle_is_invalid_arg() {
     let g = new_group();
@@ -325,8 +374,49 @@ fn sync_read_unknown_handle_is_invalid_arg() {
     }
     // SAFETY: Read 写入 errs[0]（即使 handle 无效）。
     unsafe {
-        assert_eq!(*errs, E_INVALIDARG, "未知 handle 应 E_INVALIDARG");
+        assert_eq!(*errs, OPC_E_INVALIDHANDLE, "未知 handle 应 INVALIDHANDLE");
         CoTaskMemFree(Some(states.cast()));
+        CoTaskMemFree(Some(errs.cast()));
+    }
+}
+
+/// `IOPCSyncIO::Write` 错误码映射：只读 item → OPC_E_BADRIGHTS；类型不符 → OPC_E_BADTYPE。
+#[test]
+fn sync_write_maps_opc_error_codes() {
+    let g = new_group();
+    let read_only = wide("Random.Int4");
+    let writable = wide("Bucket Brigade.Int4");
+    let defs = [make_def(&read_only, 1, true), make_def(&writable, 2, true)];
+    let mut results: *mut tagOPCITEMRESULT = core::ptr::null_mut();
+    let mut add_errs: *mut HRESULT = core::ptr::null_mut();
+    // SAFETY: g 同进程；defs/out 指针有效。
+    unsafe {
+        g.AddItems(2, defs.as_ptr(), &raw mut results, &raw mut add_errs)
+            .expect("AddItems");
+    }
+    let handles;
+    // SAFETY: AddItems 成功，results 含 2 项。
+    unsafe {
+        handles = [(*results).hServer, (*results.add(1)).hServer];
+        CoTaskMemFree(Some(results.cast()));
+        CoTaskMemFree(Some(add_errs.cast()));
+    }
+    let sync: IOPCSyncIO = g.cast().expect("QI IOPCSyncIO");
+    // 只读 item 写入 VT_I4 → BADRIGHTS。
+    let val = variant_i4(1);
+    let mut errs: *mut HRESULT = core::ptr::null_mut();
+    // SAFETY: sync 同进程；数组有效。
+    unsafe {
+        sync.Write(1, handles.as_ptr(), &raw const val, &raw mut errs)
+            .expect("Write read-only");
+        assert_eq!(*errs, OPC_E_BADRIGHTS);
+        CoTaskMemFree(Some(errs.cast()));
+
+        // 可写 item 写 VT_EMPTY（类型不符）→ BADTYPE。
+        let bad = VARIANT::default();
+        sync.Write(1, handles[1..].as_ptr(), &raw const bad, &raw mut errs)
+            .expect("Write bad type");
+        assert_eq!(*errs, OPC_E_BADTYPE);
         CoTaskMemFree(Some(errs.cast()));
     }
 }
@@ -403,6 +493,67 @@ fn sync_write_then_read_round_trip() {
 
 /// `IOPCGroupStateMgt::SetState` + `GetState` round-trip 核心：SetState 改 update_rate/
 /// active 后，GetState 反映新值（其余 in 指针 null = 不改）。
+/// `SetState`：group 级 deadband 钳到 [0,100]；NaN 拒绝且不部分更新其他字段。
+#[test]
+fn set_state_clamps_deadband_and_rejects_nan() {
+    let g = new_group();
+    let mgt: IOPCGroupStateMgt = g.cast().expect("QI IOPCGroupStateMgt");
+    let high = 150.0f32;
+    // SAFETY: mgt 同进程；high 指针有效；其余 in 指针 null=不改。
+    unsafe {
+        mgt.SetState(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &raw const high,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+        .expect("SetState high deadband");
+    }
+    let nan = f32::NAN;
+    // SAFETY: 同上。
+    let err = unsafe {
+        mgt.SetState(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &raw const nan,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    }
+    .expect_err("NaN deadband 应被拒");
+    assert_eq!(err.code(), E_INVALIDARG);
+
+    let mut rate = 0u32;
+    let mut active = BOOL::default();
+    let mut name = PWSTR::null();
+    let mut tb = 0i32;
+    let mut pd = 0.0f32;
+    let mut lc = 0u32;
+    let mut hc = 0u32;
+    let mut hs = 0u32;
+    // SAFETY: mgt 同进程；8 个 out 指针有效。
+    unsafe {
+        mgt.GetState(
+            &raw mut rate,
+            &raw mut active,
+            &raw mut name,
+            &raw mut tb,
+            &raw mut pd,
+            &raw mut lc,
+            &raw mut hc,
+            &raw mut hs,
+        )
+        .expect("GetState");
+        assert!((pd - 100.0).abs() < f32::EPSILON, "150% 应钳到 100%");
+        CoTaskMemFree(Some(name.0.cast()));
+    }
+}
+
 #[test]
 fn set_state_then_get_state_reflects() {
     let g = new_group(); // 初值 update_rate=1000, active=true
@@ -717,6 +868,44 @@ fn refresh2_pushes_ondatachange_with_transaction_id() {
     assert_eq!(count, 1, "只推 1 个 active item（inactive 过滤）");
 }
 
+/// `Refresh2` 在 group 无 active item 时也必须回调 `OnDataChange(count=0)`。
+#[test]
+fn refresh2_empty_group_still_calls_ondatachange() {
+    use windows::Win32::System::Com::IConnectionPointContainer;
+
+    let g = new_group(); // 无 item
+    let last: Arc<Mutex<Option<(u32, u32, u32)>>> = Arc::new(Mutex::new(None));
+    let last_read: Arc<Mutex<Option<(u32, u32, u32)>>> = Arc::new(Mutex::new(None));
+    let sink: IOPCDataCallback = CapturingSink {
+        last: Arc::clone(&last),
+        last_read: Arc::clone(&last_read),
+    }
+    .into();
+    let cpc: IConnectionPointContainer = g.cast().expect("QI CPC");
+    // SAFETY: cpc 同进程；IID/out 有效。
+    let cp =
+        unsafe { cpc.FindConnectionPoint(&IOPCDataCallback::IID) }.expect("FindConnectionPoint");
+    let sink_unk: IUnknown = sink.cast().expect("cast IUnknown");
+    // SAFETY: cp 同进程；sink 有效。
+    let _cookie = unsafe { cp.Advise(&sink_unk) }.expect("Advise");
+
+    let async2: IOPCAsyncIO2 = g.cast().expect("QI AsyncIO2");
+    // SAFETY: async2 同进程；参数为标量。
+    let _cancel = unsafe { async2.Refresh2(OPC_DS_DEVICE, 777) }.expect("Refresh2");
+    let mut captured = None;
+    for _ in 0..100 {
+        let c = *locked(&last);
+        if c.is_some() {
+            captured = c;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (tid, _hgroup, count) = captured.expect("空 group Refresh2 也应回调");
+    assert_eq!(tid, 777);
+    assert_eq!(count, 0, "无 active item 时 count=0");
+}
+
 /// `AsyncIO2::Read`：异步读——返回 cancelID + errors=E_PENDING，后台线程读完后
 /// `OnReadComplete(trans_id, h_group, count)` 回调（轮询等待 ≤2s）。
 #[test]
@@ -831,8 +1020,8 @@ fn async_read_per_item_errors_pending_and_invalidarg() {
         assert_eq!(*perrors, E_PENDING, "ppErrors[0]（valid）应 E_PENDING");
         assert_eq!(
             *perrors.add(1),
-            E_INVALIDARG,
-            "ppErrors[1]（未知 handle）应 E_INVALIDARG"
+            OPC_E_INVALIDHANDLE,
+            "ppErrors[1]（未知 handle）应 INVALIDHANDLE"
         );
         CoTaskMemFree(Some(perrors.cast()));
     }
@@ -863,11 +1052,14 @@ fn async_read_all_unknown_handles_returns_s_ok() {
             cancel_id, 0,
             "全未知 → cancel_id=0（无事务，不 spawn worker）"
         );
-        assert_eq!(*perrors, E_INVALIDARG, "ppErrors[0]（未知）应 E_INVALIDARG");
+        assert_eq!(
+            *perrors, OPC_E_INVALIDHANDLE,
+            "ppErrors[0]（未知）应 INVALIDHANDLE"
+        );
         assert_eq!(
             *perrors.add(1),
-            E_INVALIDARG,
-            "ppErrors[1]（未知）应 E_INVALIDARG"
+            OPC_E_INVALIDHANDLE,
+            "ppErrors[1]（未知）应 INVALIDHANDLE"
         );
         CoTaskMemFree(Some(perrors.cast()));
     }
@@ -1104,7 +1296,7 @@ fn read_max_age_returns_value_quality_and_timestamp() {
     }
 }
 
-/// `ReadMaxAge` 未知 handle：E_INVALIDARG + BAD 质量（不 panic、不返回垃圾）。
+/// `ReadMaxAge` 未知 handle：OPC_E_INVALIDHANDLE + BAD 质量（不 panic、不返回垃圾）。
 #[test]
 fn read_max_age_unknown_handle_is_invalid_arg() {
     let g = new_group();
@@ -1128,7 +1320,7 @@ fn read_max_age_unknown_handle_is_invalid_arg() {
                 &raw mut errs,
             )
             .expect("ReadMaxAge");
-        assert_eq!(*errs, E_INVALIDARG, "未知 handle 应 E_INVALIDARG");
+        assert_eq!(*errs, OPC_E_INVALIDHANDLE, "未知 handle 应 INVALIDHANDLE");
         assert_eq!(*qualities, OPC_QUALITY_BAD, "未知 handle 质量应 BAD");
         CoTaskMemFree(Some(values.cast()));
         CoTaskMemFree(Some(qualities.cast()));
@@ -1436,8 +1628,8 @@ fn set_datatypes_accepts_canonical_rejects_conversion() {
             .expect("SetDatatypes");
         assert_eq!(*errs.add(0), S_OK, "VT_EMPTY 保持 canonical");
         assert_eq!(*errs.add(1), S_OK, "与 canonical 相同");
-        assert_eq!(*errs.add(2), E_INVALIDARG, "需转换的类型拒绝");
-        assert_eq!(*errs.add(3), E_INVALIDARG, "未知 handle 拒绝");
+        assert_eq!(*errs.add(2), OPC_E_BADTYPE, "需转换的类型拒绝");
+        assert_eq!(*errs.add(3), OPC_E_INVALIDHANDLE, "未知 handle 拒绝");
         CoTaskMemFree(Some(errs.cast()));
     }
 }
@@ -1612,13 +1804,13 @@ fn item_deadband_set_get_clear() {
         CoTaskMemFree(Some(errs2.cast()));
     }
 
-    // 未知 handle → E_INVALIDARG。
+    // 未知 handle → OPC_E_INVALIDHANDLE。
     let mut errs3: *mut HRESULT = core::ptr::null_mut();
     // SAFETY: 同上。
     unsafe {
         db.SetItemDeadband(1, [9999u32].as_ptr(), pcts.as_ptr(), &raw mut errs3)
             .expect("SetItemDeadband unknown");
-        assert_eq!(*errs3, E_INVALIDARG);
+        assert_eq!(*errs3, OPC_E_INVALIDHANDLE);
         CoTaskMemFree(Some(errs3.cast()));
     }
 
@@ -1725,7 +1917,7 @@ fn item_sampling_rate_and_buffer_enable() {
     let h1 = add_item_raw(&g, "Random.Int4", 1);
     let sm: IOPCItemSamplingMgt = g.cast().expect("QI IOPCItemSamplingMgt");
 
-    // 设置 250ms：revised 回传请求值。
+    // 设置 250ms：快于 group 周期（1000ms）→ revised 钳到 1000ms。
     let requested = [250u32];
     let mut revised: *mut u32 = core::ptr::null_mut();
     let mut errs: *mut HRESULT = core::ptr::null_mut();
@@ -1740,12 +1932,12 @@ fn item_sampling_rate_and_buffer_enable() {
         )
         .expect("SetItemSamplingRate");
         assert_eq!(*errs, S_OK);
-        assert_eq!(*revised, 250, "revised = requested");
+        assert_eq!(*revised, 1000, "低于 group 周期的请求应修订为 1000ms");
         CoTaskMemFree(Some(revised.cast()));
         CoTaskMemFree(Some(errs.cast()));
     }
 
-    // 读取：250ms。
+    // 读取：1000ms（server 采纳值）。
     let mut got: *mut u32 = core::ptr::null_mut();
     let mut errs2: *mut HRESULT = core::ptr::null_mut();
     // SAFETY: 同上；out 数组由 GetItemSamplingRate 分配。
@@ -1753,12 +1945,12 @@ fn item_sampling_rate_and_buffer_enable() {
         sm.GetItemSamplingRate(1, [h1].as_ptr(), &raw mut got, &raw mut errs2)
             .expect("GetItemSamplingRate");
         assert_eq!(*errs2, S_OK);
-        assert_eq!(*got, 250, "应回读 250ms");
+        assert_eq!(*got, 1000, "应回读采纳值 1000ms");
         CoTaskMemFree(Some(got.cast()));
         CoTaskMemFree(Some(errs2.cast()));
     }
 
-    // 未知 handle → E_INVALIDARG。
+    // 未知 handle → OPC_E_INVALIDHANDLE。
     let mut revised_bad: *mut u32 = core::ptr::null_mut();
     let mut errs3: *mut HRESULT = core::ptr::null_mut();
     // SAFETY: 同上。
@@ -1771,7 +1963,7 @@ fn item_sampling_rate_and_buffer_enable() {
             &raw mut errs3,
         )
         .expect("SetItemSamplingRate unknown");
-        assert_eq!(*errs3, E_INVALIDARG);
+        assert_eq!(*errs3, OPC_E_INVALIDHANDLE);
         CoTaskMemFree(Some(revised_bad.cast()));
         CoTaskMemFree(Some(errs3.cast()));
     }

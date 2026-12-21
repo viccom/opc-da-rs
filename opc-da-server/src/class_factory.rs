@@ -5,6 +5,7 @@ use std::sync::Arc;
 use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
 use windows::Win32::System::Com::{
     CoAddRefServerProcess, CoReleaseServerProcess, IClassFactory, IClassFactory_Impl,
+    IConnectionPointContainer,
 };
 use windows::core::{BOOL, Error, GUID, IUnknown, Interface, Ref, Result, implement};
 
@@ -52,7 +53,13 @@ impl IClassFactory_Impl for Factory_Impl {
             }
             return Err(Error::from(CLASS_E_NOAGGREGATION));
         }
-        let unknown: IUnknown = ServerObj::with_data_source(self.data_source.clone()).into();
+        let server = ServerObj::with_data_source(self.data_source.clone());
+        let cp_handle = server.shutdown_cp_container_handle();
+        let unknown: IUnknown = server.into();
+        // 两阶段构造：ServerObj 已转为 COM 对象，回填 shutdown cp 的 container 弱引用。
+        if let Ok(container) = unknown.cast::<IConnectionPointContainer>() {
+            cp_handle.attach(&container);
+        }
         // SAFETY: `riid`（COM 运行时提供）为有效 GUID；`object` 为调用方提供的 out 指针。
         // query 成功则写入请求接口指针，失败则不改 `*object`（COM QueryInterface 语义）。
         unsafe { unknown.query(riid, object).ok() }
@@ -85,12 +92,12 @@ pub const CLSID_OPC_DA_SERVER: GUID = GUID::from_u128(0x9a7b_3c2d_4e5f_6789_abcd
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opc_da_client::bindings::comn::IOPCCommon;
+    use opc_da_client::bindings::comn::{IOPCCommon, IOPCShutdown};
     use opc_da_client::bindings::da::{IOPCServer, OPC_STATUS_RUNNING};
     use windows::Win32::System::Com::{
         CLSCTX_LOCAL_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoRegisterClassObject,
-        CoResumeClassObjects, CoRevokeClassObject, CoTaskMemFree, REGCLS_MULTIPLEUSE,
-        REGCLS_SUSPENDED,
+        CoResumeClassObjects, CoRevokeClassObject, CoTaskMemFree, IConnectionPointContainer,
+        REGCLS_MULTIPLEUSE, REGCLS_SUSPENDED,
     };
 
     /// 自激活测试：同进程 `CoRegisterClassObject` + `CoCreateInstance` 命中，
@@ -115,6 +122,21 @@ mod tests {
                 CoCreateInstance(&CLSID_OPC_DA_SERVER, None, CLSCTX_LOCAL_SERVER)
                     .expect("CoCreateInstance");
             assert!(server.cast::<IOPCCommon>().is_ok(), "QI IOPCCommon 失败");
+
+            // 两阶段构造验证：Factory 回填 shutdown cp 的 container，cp 可反向查回。
+            let container: IConnectionPointContainer =
+                server.cast().expect("QI IConnectionPointContainer");
+            let cp = container
+                .FindConnectionPoint(&IOPCShutdown::IID)
+                .expect("FindConnectionPoint(IOPCShutdown)");
+            let back: IConnectionPointContainer = cp
+                .GetConnectionPointContainer()
+                .expect("GetConnectionPointContainer");
+            assert_eq!(
+                Interface::as_raw(&back),
+                Interface::as_raw(&container),
+                "shutdown cp 应回指 ServerObj 的 container"
+            );
 
             // 退出验证：GetStatus 返回有效结构（state / group_count / vendor）。
             // SAFETY: GetStatus（unsafe）+ 解引用返回结构 + CoTaskMemFree 均在 self_activate

@@ -128,17 +128,18 @@ pub struct PropValue {
     pub description: &'static str,
     /// 属性值（`with_values = false` 时为 `VT_EMPTY`）。
     pub value: VARIANT,
-    /// 该属性的状态（未知属性 id → `E_INVALIDARG`）。
+    /// 该属性的状态（未知属性 id → `OPC_E_INVALID_PID`）。
     pub hr: HRESULT,
 }
 
-/// 计算 `item_id` 在 `prop_ids` 上的属性取值；`prop_ids` 为空 = 全部内置属性。
+/// 计算 `item_id` 在 `prop_ids` 上的属性取值；`prop_ids` 为空 = 全部可用属性（内置 +
+/// 数据源声明 EU range 时的 EU 属性）。
 ///
 /// 元数据（id / vt / 描述）与取值都来自 [`crate::objects::item_properties`]（与
-/// `IOPCItemProperties` 同源）。顺序与 `prop_ids` 一致（空时为内置顺序）。
+/// `IOPCItemProperties` 同源）。顺序与 `prop_ids` 一致（空时为内置顺序 + EU 属性）。
 /// `with_values = false` 时 `value` 为 `VT_EMPTY`、`hr` 仍按 id 判定，对应
 /// `IOPCBrowse` 的 `bReturnPropertyValues = FALSE`。未知 item → 空列表（调用方据此给
-/// `E_INVALIDARG`）。
+/// `OPC_E_UNKNOWNITEMID`）。
 #[must_use]
 pub fn property_values(
     ds: &dyn DataSource,
@@ -146,17 +147,16 @@ pub fn property_values(
     prop_ids: &[u32],
     with_values: bool,
 ) -> Vec<PropValue> {
-    use crate::objects::item_properties::{
-        BUILTIN_PROPERTY_IDS, builtin_specs, find_spec, property_value,
-    };
+    use crate::objects::item_properties::{available_specs, find_spec, property_value};
     let Some(meta) = ds.item_meta(item_id) else {
         return Vec::new();
     };
-    let specs = builtin_specs(meta);
-    let ids: &[u32] = if prop_ids.is_empty() {
-        &BUILTIN_PROPERTY_IDS
+    let range = ds.item_range(item_id);
+    let specs = available_specs(meta, range);
+    let ids: Vec<u32> = if prop_ids.is_empty() {
+        specs.iter().map(|s| s.id).collect()
     } else {
-        prop_ids
+        prop_ids.to_vec()
     };
     // 只在需要取值时读一次数据源。
     let (read_v, read_q) = if with_values {
@@ -172,10 +172,10 @@ pub fn property_values(
                 None => (0, ""),
             };
             let (value, hr) = if with_values {
-                property_value(id, meta, &read_v, read_q)
+                property_value(id, meta, &read_v, read_q, range)
             } else {
-                // 不带值：hr 仍按 id 判定（未知 id → E_INVALIDARG），value 保持 VT_EMPTY。
-                let (_, hr) = property_value(id, meta, &VARIANT::default(), 0);
+                // 不带值：hr 仍按 id 判定（未知 id → OPC_E_INVALID_PID），value 保持 VT_EMPTY。
+                let (_, hr) = property_value(id, meta, &VARIANT::default(), 0, range);
                 (VARIANT::default(), hr)
             };
             PropValue {
@@ -193,8 +193,8 @@ pub fn property_values(
 mod tests {
     use super::*;
     use crate::data_source::SimDataSource;
+    use crate::objects::opc_error::OPC_E_INVALID_PID;
     use opc_da_client::bindings::da::{OPC_PROPERTY_DATATYPE, OPC_PROPERTY_VALUE};
-    use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::System::Variant::{VT_I2, VT_I4};
 
     fn flat() -> SimDataSource {
@@ -246,12 +246,12 @@ mod tests {
         assert!(props.iter().all(|p| p.hr.is_ok()), "已知 item 应全部 S_OK");
         // 不带值：仍返回 4 条元数据。
         assert_eq!(property_values(&ds, "Random.Int4", &[], false).len(), 4);
-        // 未知 item → 空列表（调用方据此给 E_INVALIDARG）。
+        // 未知 item → 空列表（调用方据此给 OPC_E_UNKNOWNITEMID）。
         assert!(property_values(&ds, "No.Such.Tag", &[], true).is_empty());
-        // 未知属性 id → 该条 hr = E_INVALIDARG。
+        // 未知属性 id → 该条 hr = OPC_E_INVALID_PID。
         let unknown = property_values(&ds, "Random.Int4", &[9999], true);
         assert_eq!(unknown.len(), 1);
-        assert_eq!(unknown[0].hr, E_INVALIDARG);
+        assert_eq!(unknown[0].hr, OPC_E_INVALID_PID);
     }
 
     /// A7：flat 命名空间对非空 item_id（叶子）返回空——叶子没有子节点。
