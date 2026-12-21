@@ -36,15 +36,16 @@ use windows::core::{
 
 use opc_da_client::bindings::comn::{IOPCCommon, IOPCCommon_Impl, IOPCShutdown};
 use opc_da_client::bindings::da::{
-    IOPCBrowseServerAddressSpace, IOPCBrowseServerAddressSpace_Impl, IOPCItemIO, IOPCItemIO_Impl,
-    IOPCItemProperties, IOPCItemProperties_Impl, IOPCServer, IOPCServer_Impl,
-    IOPCServerPublicGroups, IOPCServerPublicGroups_Impl, OPC_BRANCH, OPC_BROWSE_DOWN,
-    OPC_BROWSE_TO, OPC_BROWSE_UP, OPC_ENUM_ALL, OPC_ENUM_ALL_CONNECTIONS, OPC_ENUM_PRIVATE,
-    OPC_ENUM_PRIVATE_CONNECTIONS, OPC_ENUM_PUBLIC, OPC_ENUM_PUBLIC_CONNECTIONS, OPC_LEAF,
-    OPC_NS_FLAT, OPC_NS_HIERARCHIAL, OPC_PROPERTY_ACCESS_RIGHTS, OPC_PROPERTY_DATATYPE,
-    OPC_PROPERTY_QUALITY, OPC_PROPERTY_VALUE, OPC_READABLE, OPC_STATUS_RUNNING, OPC_WRITEABLE,
-    tagOPCBROWSEDIRECTION, tagOPCBROWSETYPE, tagOPCENUMSCOPE, tagOPCITEMVQT, tagOPCNAMESPACETYPE,
-    tagOPCSERVERSTATUS,
+    IOPCBrowse, IOPCBrowse_Impl, IOPCBrowseServerAddressSpace, IOPCBrowseServerAddressSpace_Impl,
+    IOPCItemIO, IOPCItemIO_Impl, IOPCItemProperties, IOPCItemProperties_Impl, IOPCServer,
+    IOPCServer_Impl, IOPCServerPublicGroups, IOPCServerPublicGroups_Impl, OPC_BRANCH,
+    OPC_BROWSE_DOWN, OPC_BROWSE_HASCHILDREN, OPC_BROWSE_TO, OPC_BROWSE_UP, OPC_ENUM_ALL,
+    OPC_ENUM_ALL_CONNECTIONS, OPC_ENUM_PRIVATE, OPC_ENUM_PRIVATE_CONNECTIONS, OPC_ENUM_PUBLIC,
+    OPC_ENUM_PUBLIC_CONNECTIONS, OPC_LEAF, OPC_NS_FLAT, OPC_NS_HIERARCHIAL,
+    OPC_PROPERTY_ACCESS_RIGHTS, OPC_PROPERTY_DATATYPE, OPC_PROPERTY_QUALITY, OPC_PROPERTY_VALUE,
+    OPC_READABLE, OPC_STATUS_RUNNING, OPC_WRITEABLE, tagOPCBROWSEDIRECTION, tagOPCBROWSEELEMENT,
+    tagOPCBROWSEFILTER, tagOPCBROWSETYPE, tagOPCENUMSCOPE, tagOPCITEMPROPERTIES,
+    tagOPCITEMPROPERTY, tagOPCITEMVQT, tagOPCNAMESPACETYPE, tagOPCSERVERSTATUS,
 };
 
 use crate::data_source::{
@@ -63,6 +64,7 @@ use crate::objects::{ConnectionPoint, GroupObj, StringEnum, pwstr_to_string};
     IConnectionPointContainer,
     IOPCItemProperties,
     IOPCItemIO,
+    IOPCBrowse,
     IOPCBrowseServerAddressSpace
 )]
 pub struct ServerObj {
@@ -1208,6 +1210,360 @@ impl IOPCItemIO_Impl for ServerObj_Impl {
     }
 }
 
+/// 分配一个 0 结尾宽串（`CoTaskMemAlloc`，所有权交 client）；失败返回 null。
+fn alloc_wide_str(s: &str) -> PWSTR {
+    let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: CoTaskMemAlloc wide.len()*2 字节；失败返回 null。
+    let ptr = unsafe { CoTaskMemAlloc(wide.len() * 2) }.cast::<u16>();
+    if ptr.is_null() {
+        return PWSTR::null();
+    }
+    // SAFETY: ptr 刚分配足够空间；拷贝含 null 终止符的宽串。
+    unsafe { copy_nonoverlapping(wide.as_ptr(), ptr, wide.len()) };
+    PWSTR(ptr)
+}
+
+/// 把一个 item 的属性块搬进 COM 内存（`tagOPCITEMPROPERTIES`）。
+///
+/// - 未知 item / 无属性 → 零化块 + `hrErrorID = E_INVALIDARG`；
+/// - 分配失败 → 零化块 + `hrErrorID = E_OUTOFMEMORY`（已分配的串先释放）。
+fn alloc_property_block(
+    ds: &dyn DataSource,
+    item_id: &str,
+    prop_ids: &[u32],
+    with_values: bool,
+) -> tagOPCITEMPROPERTIES {
+    let props = crate::objects::browse_da3::property_values(ds, item_id, prop_ids, with_values);
+    if props.is_empty() {
+        return tagOPCITEMPROPERTIES {
+            hrErrorID: E_INVALIDARG,
+            ..Default::default()
+        };
+    }
+    let n = props.len();
+    // SAFETY: CoTaskMemAlloc size_of*n（n > 0）。
+    let arr = unsafe { CoTaskMemAlloc(size_of::<tagOPCITEMPROPERTY>().saturating_mul(n)) }
+        .cast::<tagOPCITEMPROPERTY>();
+    if arr.is_null() {
+        return tagOPCITEMPROPERTIES {
+            hrErrorID: E_OUTOFMEMORY,
+            ..Default::default()
+        };
+    }
+    for (built, p) in props.into_iter().enumerate() {
+        let item_wide = alloc_wide_str(item_id);
+        let desc_wide = alloc_wide_str(p.description);
+        if item_wide.is_null() || desc_wide.is_null() {
+            // 回滚：本轮已分配的串 + 之前完整元素 + 数组。
+            // SAFETY: built 个元素已完整写入；未写入的槽不读。
+            unsafe {
+                if !item_wide.is_null() {
+                    CoTaskMemFree(Some(item_wide.0.cast()));
+                }
+                if !desc_wide.is_null() {
+                    CoTaskMemFree(Some(desc_wide.0.cast()));
+                }
+                for k in 0..built {
+                    let e = &*arr.add(k);
+                    CoTaskMemFree(Some(e.szItemID.0.cast()));
+                    CoTaskMemFree(Some(e.szDescription.0.cast()));
+                }
+                CoTaskMemFree(Some(arr.cast()));
+            }
+            return tagOPCITEMPROPERTIES {
+                hrErrorID: E_OUTOFMEMORY,
+                ..Default::default()
+            };
+        }
+        // SAFETY: arr 含 n 个未初始化槽；built < n。tagOPCITEMPROPERTY 含 VARIANT（Drop）→ ptr::write。
+        unsafe {
+            std::ptr::write(
+                arr.add(built),
+                tagOPCITEMPROPERTY {
+                    vtDataType: p.vt,
+                    wReserved: 0,
+                    dwPropertyID: p.id,
+                    szItemID: item_wide,
+                    szDescription: desc_wide,
+                    vValue: p.value,
+                    hrErrorID: p.hr,
+                    dwReserved: 0,
+                },
+            );
+        }
+    }
+    tagOPCITEMPROPERTIES {
+        hrErrorID: S_OK,
+        dwNumProperties: u32::try_from(n).unwrap_or(u32::MAX),
+        pItemProperties: arr,
+        dwReserved: 0,
+    }
+}
+
+/// 释放 [`alloc_property_block`] 分配的内存（中途失败回滚用）。
+///
+/// # Safety
+///
+/// `block` 必须是 [`alloc_property_block`] 成功返回的结构（或其零化版本），且此后未被释放。
+unsafe fn free_property_block(block: &tagOPCITEMPROPERTIES) {
+    if block.pItemProperties.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 block 来自 alloc_property_block，数组含 dwNumProperties 个有效元素。
+    unsafe {
+        for k in 0..block.dwNumProperties as usize {
+            let e = &*block.pItemProperties.add(k);
+            CoTaskMemFree(Some(e.szItemID.0.cast()));
+            CoTaskMemFree(Some(e.szDescription.0.cast()));
+        }
+        CoTaskMemFree(Some(block.pItemProperties.cast()));
+    }
+}
+
+impl IOPCBrowse_Impl for ServerObj_Impl {
+    /// `GetProperties`：批量取 item 属性（DA 3.0；不需要建 group）。
+    ///
+    /// `dwPropertyCount == 0` 表示"全部内置属性"；未知 item 的那一项 `hrErrorID` 为
+    /// `E_INVALIDARG`、属性数为 0。
+    fn GetProperties(
+        &self,
+        dwitemcount: u32,
+        pszitemids: *const PCWSTR,
+        breturnpropertyvalues: BOOL,
+        dwpropertycount: u32,
+        pdwpropertyids: *const u32,
+        ppitemproperties: *mut *mut tagOPCITEMPROPERTIES,
+    ) -> Result<()> {
+        if ppitemproperties.is_null() {
+            return Err(E_POINTER.into());
+        }
+        if dwitemcount == 0 {
+            // SAFETY: 调用方 out 指针；空操作写 null。
+            unsafe { *ppitemproperties = core::ptr::null_mut() };
+            return Ok(());
+        }
+        if pszitemids.is_null() || (dwpropertycount > 0 && pdwpropertyids.is_null()) {
+            // SAFETY: out 置 null，防 client 读垃圾指针。
+            unsafe { *ppitemproperties = core::ptr::null_mut() };
+            return Err(E_POINTER.into());
+        }
+        let n = dwitemcount as usize;
+        // SAFETY: pdwpropertyids 含 dwpropertycount 项（上面校验）。
+        let prop_ids: Vec<u32> = (0..dwpropertycount as usize)
+            .map(|i| unsafe { *pdwpropertyids.add(i) })
+            .collect();
+        let with_values = breturnpropertyvalues.as_bool();
+        // SAFETY: CoTaskMemAlloc blocks[n]（checked_mul 防 32 位溢出）。
+        let blocks = unsafe {
+            CoTaskMemAlloc(
+                size_of::<tagOPCITEMPROPERTIES>()
+                    .checked_mul(n)
+                    .ok_or(E_OUTOFMEMORY)?,
+            )
+        }
+        .cast::<tagOPCITEMPROPERTIES>();
+        if blocks.is_null() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        for i in 0..n {
+            // SAFETY: pszitemids 含 dwitemcount 项；i < n。
+            let id = pcwstr_to_string(unsafe { *pszitemids.add(i) });
+            let block = alloc_property_block(&*self.data_source, &id, &prop_ids, with_values);
+            if block.hrErrorID == E_OUTOFMEMORY {
+                // SAFETY: 前 i 个块已完整写入；数组由本函数分配。
+                unsafe {
+                    for k in 0..i {
+                        free_property_block(&*blocks.add(k));
+                    }
+                    CoTaskMemFree(Some(blocks.cast()));
+                }
+                return Err(E_OUTOFMEMORY.into());
+            }
+            // SAFETY: blocks 含 n 个未初始化槽；i < n。tagOPCITEMPROPERTIES 只含裸指针（无 Drop）。
+            unsafe { std::ptr::write(blocks.add(i), block) };
+        }
+        // SAFETY: out 指针非空（上面校验）。
+        unsafe { *ppitemproperties = blocks };
+        Ok(())
+    }
+
+    /// `Browse`：DA 3.0 一次性浏览（元素名 / item id / 子节点标志 / 属性 / 续点）。
+    ///
+    /// - `szItemID` 空 = 根；hierarchical 下按 `.` 分段定位。
+    /// - `dwBrowseFilter`：ALL / BRANCHES / ITEMS；`szElementNameFilter` 为名称子串过滤；
+    ///   `szVendorFilter` 无对应语义（本 server 无 vendor 专有元素），忽略。
+    /// - 续点无状态：返回 `"<item_id>\u{1f}<offset>"`，client 回传即可继续。
+    /// - `bReturnAllProperties` / `dwPropertyCount > 0` 决定是否附带属性块；
+    ///   `bReturnPropertyValues` 决定是否带值。
+    #[allow(clippy::too_many_arguments)] // COM vtable 签名固定
+    #[allow(clippy::too_many_lines)] // 一次性 marshalling：解析续点 → 分页 → 属性 → out 参数
+    fn Browse(
+        &self,
+        szitemid: &PCWSTR,
+        pszcontinuationpoint: *mut PWSTR,
+        dwmaxelementsreturned: u32,
+        dwbrowsefilter: tagOPCBROWSEFILTER,
+        szelementnamefilter: &PCWSTR,
+        _szvendorfilter: &PCWSTR,
+        breturnallproperties: BOOL,
+        breturnpropertyvalues: BOOL,
+        dwpropertycount: u32,
+        pdwpropertyids: *const u32,
+        pbmoreelements: *mut BOOL,
+        pdwcount: *mut u32,
+        ppbrowseelements: *mut *mut tagOPCBROWSEELEMENT,
+    ) -> Result<()> {
+        if pszcontinuationpoint.is_null()
+            || pbmoreelements.is_null()
+            || pdwcount.is_null()
+            || ppbrowseelements.is_null()
+            || (dwpropertycount > 0 && pdwpropertyids.is_null())
+        {
+            return Err(E_POINTER.into());
+        }
+        let item_id = pwstr_to_string(PWSTR(szitemid.as_ptr().cast_mut()));
+        // SAFETY: pszcontinuationpoint 非空（上面校验）。
+        let cp_in = unsafe { *pszcontinuationpoint };
+        // 解析续点（server 拥有该串的生命周期：读完即释放）。
+        let start = if cp_in.is_null() {
+            0
+        } else {
+            let cp = pwstr_to_string(cp_in);
+            // SAFETY: cp_in 由本 server 先前经 CoTaskMemAlloc 分配，所有权在 server。
+            unsafe { CoTaskMemFree(Some(cp_in.0.cast())) };
+            match crate::objects::browse_da3::parse_continuation(&cp) {
+                Some((id, offset)) if id == item_id => offset,
+                _ => return Err(Error::from(E_INVALIDARG)),
+            }
+        };
+        let name_filter = pcwstr_to_string(*szelementnamefilter);
+        let elements = crate::objects::browse_da3::browse_elements(
+            &*self.data_source,
+            &item_id,
+            dwbrowsefilter.0,
+            &name_filter,
+        );
+        let total = elements.len();
+        let limit = if dwmaxelementsreturned == 0 {
+            usize::MAX
+        } else {
+            dwmaxelementsreturned as usize
+        };
+        let start = start.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let more = end < total;
+        // 属性 id 列表（空 = 全部内置属性，仅在 bReturnAllProperties 时使用）。
+        // SAFETY: pdwpropertyids 含 dwpropertycount 项（上面校验）。
+        let prop_ids: Vec<u32> = (0..dwpropertycount as usize)
+            .map(|i| unsafe { *pdwpropertyids.add(i) })
+            .collect();
+        let want_all = breturnallproperties.as_bool();
+        let with_values = breturnpropertyvalues.as_bool();
+        let page = &elements[start..end];
+        let n = page.len();
+        let arr = if n == 0 {
+            core::ptr::null_mut()
+        } else {
+            // SAFETY: CoTaskMemAlloc elements[n]（checked_mul 防溢出）。
+            let p = unsafe {
+                CoTaskMemAlloc(
+                    size_of::<tagOPCBROWSEELEMENT>()
+                        .checked_mul(n)
+                        .ok_or(E_OUTOFMEMORY)?,
+                )
+            }
+            .cast::<tagOPCBROWSEELEMENT>();
+            if p.is_null() {
+                return Err(E_OUTOFMEMORY.into());
+            }
+            p
+        };
+        for (i, e) in page.iter().enumerate() {
+            let name = alloc_wide_str(&e.name);
+            let id = alloc_wide_str(&e.item_id);
+            if name.is_null() || id.is_null() {
+                // 回滚：本轮串 + 之前元素（含属性块）+ 数组。
+                // SAFETY: i 个元素已完整写入；数组由本函数分配。
+                unsafe {
+                    if !name.is_null() {
+                        CoTaskMemFree(Some(name.0.cast()));
+                    }
+                    if !id.is_null() {
+                        CoTaskMemFree(Some(id.0.cast()));
+                    }
+                    for k in 0..i {
+                        let prev = &*arr.add(k);
+                        CoTaskMemFree(Some(prev.szName.0.cast()));
+                        CoTaskMemFree(Some(prev.szItemID.0.cast()));
+                        free_property_block(&prev.ItemProperties);
+                    }
+                    CoTaskMemFree(Some(arr.cast()));
+                }
+                return Err(E_OUTOFMEMORY.into());
+            }
+            let props = if want_all || !prop_ids.is_empty() {
+                let ids: &[u32] = if want_all { &[] } else { &prop_ids };
+                alloc_property_block(&*self.data_source, &e.item_id, ids, with_values)
+            } else {
+                tagOPCITEMPROPERTIES::default()
+            };
+            if props.hrErrorID == E_OUTOFMEMORY {
+                // SAFETY: 同上回滚路径（name/id 已分配，需一并释放）。
+                unsafe {
+                    CoTaskMemFree(Some(name.0.cast()));
+                    CoTaskMemFree(Some(id.0.cast()));
+                    for k in 0..i {
+                        let prev = &*arr.add(k);
+                        CoTaskMemFree(Some(prev.szName.0.cast()));
+                        CoTaskMemFree(Some(prev.szItemID.0.cast()));
+                        free_property_block(&prev.ItemProperties);
+                    }
+                    CoTaskMemFree(Some(arr.cast()));
+                }
+                return Err(E_OUTOFMEMORY.into());
+            }
+            // SAFETY: arr 含 n 个未初始化槽；i < n。tagOPCBROWSEELEMENT 含裸指针（无 Drop）。
+            unsafe {
+                std::ptr::write(
+                    arr.add(i),
+                    tagOPCBROWSEELEMENT {
+                        szName: name,
+                        szItemID: id,
+                        dwFlagValue: if e.is_branch {
+                            OPC_BROWSE_HASCHILDREN
+                        } else {
+                            0
+                        },
+                        dwReserved: 0,
+                        ItemProperties: props,
+                    },
+                );
+            }
+        }
+        let cp_out = if more {
+            let encoded = crate::objects::browse_da3::encode_continuation(&item_id, end);
+            alloc_wide_str(&encoded)
+        } else {
+            PWSTR::null()
+        };
+        // SAFETY: 4 个 out 指针非空（上面校验）。
+        unsafe {
+            *pszcontinuationpoint = cp_out;
+            *pbmoreelements = BOOL::from(more);
+            *pdwcount = u32::try_from(n).unwrap_or(u32::MAX);
+            *ppbrowseelements = arr;
+        }
+        tracing::debug!(
+            method = "Browse",
+            item_id = %item_id,
+            total,
+            returned = n,
+            more
+        );
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1220,9 +1576,10 @@ mod tests {
         IEnumOPCItemAttributes, IOPCBrowseServerAddressSpace, IOPCItemIO, IOPCItemMgt,
         IOPCItemProperties, IOPCServer, IOPCServerPublicGroups, OPC_BRANCH, OPC_BROWSE_DOWN,
         OPC_BROWSE_TO, OPC_BROWSE_UP, OPC_FLAT, OPC_LEAF, OPC_NS_FLAT, OPC_NS_HIERARCHIAL,
-        tagOPCBROWSEDIRECTION, tagOPCBROWSETYPE, tagOPCITEMVQT,
+        tagOPCBROWSEDIRECTION, tagOPCBROWSEELEMENT, tagOPCBROWSETYPE, tagOPCITEMPROPERTIES,
+        tagOPCITEMVQT,
     };
-    use windows::Win32::Foundation::{E_NOTIMPL, FILETIME, S_OK};
+    use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, FILETIME, S_OK};
     use windows::Win32::System::Com::{
         CoTaskMemFree, IConnectionPoint, IConnectionPointContainer, IEnumString,
     };
@@ -1933,5 +2290,125 @@ mod tests {
         assert_eq!(err.code(), E_FAIL);
         // SAFETY: 同上；GetState 应仍为 private。
         assert!(!unsafe { cloned_pgs.GetState().expect("GetState") }.as_bool());
+    }
+
+    // ── IOPCBrowse（DA 3.0） ────────────────────────────────────────────────
+
+    /// 释放一页 browse 元素（含每元素的属性块）。
+    ///
+    /// # Safety
+    ///
+    /// `elems` 必须是 `IOPCBrowse::Browse` 返回的数组，且此后未被释放。
+    unsafe fn free_browse_page(elems: *mut tagOPCBROWSEELEMENT, count: u32) {
+        if elems.is_null() {
+            return;
+        }
+        // SAFETY: 调用方保证数组含 count 个完整元素。
+        unsafe {
+            for i in 0..count as usize {
+                let e = &*elems.add(i);
+                CoTaskMemFree(Some(e.szName.0.cast()));
+                CoTaskMemFree(Some(e.szItemID.0.cast()));
+                super::free_property_block(&e.ItemProperties);
+            }
+            CoTaskMemFree(Some(elems.cast()));
+        }
+    }
+
+    /// `IOPCBrowse::Browse`：分页（2 + 续点 + 2）+ 属性块 + 元素名/item id + 子节点标志。
+    #[test]
+    fn browse_da3_pages_with_continuation_and_properties() {
+        use opc_da_client::bindings::da::{IOPCBrowse, OPC_BROWSE_FILTER_ITEMS};
+        let b: IOPCBrowse = ServerObj::new().into();
+
+        // 第一页：2 个元素 + 续点 + 全部属性（带值）。
+        let mut cp = PWSTR::null();
+        let mut more = BOOL::default();
+        let mut count = 0u32;
+        let mut elems: *mut tagOPCBROWSEELEMENT = core::ptr::null_mut();
+        // SAFETY: b 同进程；参数/out 指针有效。
+        unsafe {
+            b.Browse(
+                PCWSTR::null(),
+                &raw mut cp,
+                2,
+                OPC_BROWSE_FILTER_ITEMS,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                true,
+                true,
+                &[],
+                &raw mut more,
+                &raw mut count,
+                &raw mut elems,
+            )
+            .expect("Browse page 1");
+            assert_eq!(count, 2, "第一页 2 个元素");
+            assert!(more.as_bool(), "还有剩余元素");
+            assert!(!cp.is_null(), "应返回续点");
+            let e0 = &*elems;
+            assert!(!e0.szName.is_null() && !e0.szItemID.is_null());
+            assert_eq!(e0.dwFlagValue, 0, "flat 叶子无子节点标志");
+            assert_eq!(e0.ItemProperties.hrErrorID, S_OK);
+            assert_eq!(e0.ItemProperties.dwNumProperties, 4, "应带 4 个属性");
+            free_browse_page(elems, count);
+        }
+
+        // 第二页：回传续点，应拿到剩余 2 个且没有更多。
+        let mut cp2 = cp;
+        let mut more2 = BOOL::default();
+        let mut count2 = 0u32;
+        let mut elems2: *mut tagOPCBROWSEELEMENT = core::ptr::null_mut();
+        // SAFETY: 同上；cp2 是上一页返回的续点（server 拥有，本调用内释放）。
+        unsafe {
+            b.Browse(
+                PCWSTR::null(),
+                &raw mut cp2,
+                2,
+                OPC_BROWSE_FILTER_ITEMS,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                false,
+                false,
+                &[],
+                &raw mut more2,
+                &raw mut count2,
+                &raw mut elems2,
+            )
+            .expect("Browse page 2");
+            assert_eq!(count2, 2, "第二页 2 个元素");
+            assert!(!more2.as_bool(), "已无剩余元素");
+            assert!(cp2.is_null(), "无更多元素时不返回续点");
+            assert_eq!(
+                (*elems2).ItemProperties.dwNumProperties,
+                0,
+                "未请求属性时不应附带属性块"
+            );
+            free_browse_page(elems2, count2);
+        }
+    }
+
+    /// `IOPCBrowse::GetProperties`：批量属性；未知 item 的 `hrErrorID` 为 `E_INVALIDARG`。
+    #[test]
+    fn browse_da3_get_properties_batch() {
+        use opc_da_client::bindings::da::IOPCBrowse;
+        let b: IOPCBrowse = ServerObj::new().into();
+        let known = wide("Random.Int4");
+        let unknown = wide("No.Such.Tag");
+        let ids = [PCWSTR(known.as_ptr()), PCWSTR(unknown.as_ptr())];
+        let mut blocks: *mut tagOPCITEMPROPERTIES = core::ptr::null_mut();
+        // SAFETY: b 同进程；ids/out 指针有效。
+        unsafe {
+            b.GetProperties(2, ids.as_ptr(), true, &[], &raw mut blocks)
+                .expect("GetProperties");
+            let k = &*blocks;
+            assert_eq!(k.hrErrorID, S_OK);
+            assert_eq!(k.dwNumProperties, 4, "已知 item 4 个属性");
+            let u = &*blocks.add(1);
+            assert_eq!(u.hrErrorID, E_INVALIDARG, "未知 item 应报错");
+            assert_eq!(u.dwNumProperties, 0);
+            super::free_property_block(k);
+            CoTaskMemFree(Some(blocks.cast()));
+        }
     }
 }

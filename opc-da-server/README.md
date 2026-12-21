@@ -12,13 +12,13 @@ Native OPC DA **Custom Server** library for Rust — implement OPC DA servers as
 
 | Host | Interfaces |
 | :--- | :--- |
-| Server object | `IOPCServer` (AddGroup / RemoveGroup / GetStatus / GetGroupByName / CreateGroupEnumerator), `IOPCCommon` (locale + client name), `IOPCServerPublicGroups` (GetPublicGroupByName / RemovePublicGroup), `IConnectionPointContainer` (IOPCShutdown), `IOPCItemProperties`, `IOPCItemIO` (DA 3.0 direct read/write), `IOPCBrowseServerAddressSpace` (flat + hierarchical, with browse filters) |
+| Server object | `IOPCServer` (AddGroup / RemoveGroup / GetStatus / GetGroupByName / CreateGroupEnumerator), `IOPCCommon` (locale + client name), `IOPCServerPublicGroups` (GetPublicGroupByName / RemovePublicGroup), `IConnectionPointContainer` (IOPCShutdown), `IOPCItemProperties`, `IOPCItemIO` (DA 3.0 direct read/write), `IOPCBrowse` (DA 3.0: paged Browse + GetProperties), `IOPCBrowseServerAddressSpace` (flat + hierarchical, with browse filters) |
 | Group object | `IOPCItemMgt` (incl. SetDatatypes / CreateEnumerator), `IOPCGroupStateMgt` (incl. CloneGroup), `IOPCPublicGroupStateMgt` (GetState / MoveToPublic), `IOPCGroupStateMgt2` (SetKeepAlive / GetKeepAlive), `IOPCSyncIO`, `IOPCSyncIO2` (ReadMaxAge / WriteVQT), `IOPCAsyncIO2` (Read / Write / Refresh2 / Cancel2 / SetEnable / GetEnable), `IOPCAsyncIO3` (ReadMaxAge / WriteVQT / RefreshMaxAge), `IOPCItemDeadbandMgt` (per-item deadband), `IOPCItemSamplingMgt` (per-item sampling rate / buffer flag), `IConnectionPointContainer` (IOPCDataCallback, incl. EnumConnectionPoints) |
 | Infrastructure | `IClassFactory` (LockServer → CoAddRef/ReleaseServerProcess), `IEnumString`, `IEnumConnectionPoints`, `IEnumOPCItemAttributes`, `IConnectionPoint` |
 
-Still `E_NOTIMPL` / not implemented as an interface: `IOPCBrowse` (DA 3.0), `IOPCAsyncIO`
-(DA 1.0) / `IDataObject`, and `IClassFactory` aggregation. All sub-methods of the implemented
-interfaces are done.
+Not implemented at all: `IOPCAsyncIO` (DA 1.0) / `IDataObject`, and `IClassFactory`
+aggregation. Every other DA 1.0-3.0 interface a custom server is expected to expose is
+implemented, including all sub-methods.
 
 ## Behaviour notes
 
@@ -39,6 +39,11 @@ interfaces are done.
 - **Browse filters**: `IOPCBrowseServerAddressSpace::BrowseOPCItemIDs` honours
   `szFilterCriteria` (case-insensitive substring), `vtDataTypeFilter` and
   `dwAccessRightsFilter`.
+- **DA 3.0 browse**: `IOPCBrowse::Browse` pages through elements with a *stateless*
+  continuation point (the item id and next offset joined by U+001F), honours the browse filter
+  and the element-name filter, and attaches property blocks when `bReturnAllProperties` or an
+  explicit property-id list is given (values optional). `GetProperties` returns property blocks
+  for a batch of item ids.
 - **Public groups**: `MoveToPublic` marks a group public in a process-wide registry, so
   `IOPCServerPublicGroups::GetPublicGroupByName` works across `ServerObj` instances (one per
   client under DCOM). The registry is populated by the creating `ServerObj` (which owns the
