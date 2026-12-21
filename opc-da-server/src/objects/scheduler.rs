@@ -361,8 +361,8 @@ fn push_one(job: &PublishJob) {
                     if !due {
                         continue;
                     }
+                    entry.last_eval = Some(Instant::now());
                 }
-                entry.last_eval = Some(Instant::now());
                 let (val, qual, t) = job.data_source.read(&entry.item_id);
                 let nv = crate::data_source::normalize_variant(&val);
                 let range = job.data_source.item_range(&entry.item_id);

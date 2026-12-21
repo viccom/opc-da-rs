@@ -10,18 +10,13 @@
 //! U+001F，不会与 item id 冲突。
 
 use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_I2, VT_I4};
 use windows::core::HRESULT;
 
 use crate::data_source::{DataSource, NsNode, NsOrganization, variant_i2, variant_i4};
 use opc_da_client::bindings::da::{
     OPC_PROPERTY_ACCESS_RIGHTS, OPC_PROPERTY_DATATYPE, OPC_PROPERTY_QUALITY, OPC_PROPERTY_VALUE,
 };
-
-/// `VT_I2` / `VT_I4` 的原始值（属性 `vtDataType` 用）。
-const VT_I2: u16 = 2;
-/// 见 [`VT_I2`]。
-const VT_I4: u16 = 3;
 
 /// `OPC_BROWSE_FILTER_ALL`（branch + leaf）。语义上是"既非 BRANCHES 也非 ITEMS"的默认分支，
 /// 没有显式比较点，保留供测试/文档引用。
@@ -180,7 +175,7 @@ pub fn property_values(
         .map(|&id| {
             let (vt, description, value, hr) = match id {
                 OPC_PROPERTY_DATATYPE => (
-                    VT_I2,
+                    VT_I2.0,
                     "Data type",
                     if with_values {
                         variant_i2(meta.data_type.0.cast_signed())
@@ -191,7 +186,7 @@ pub fn property_values(
                 ),
                 OPC_PROPERTY_VALUE => (meta.data_type.0, "Value", read_v.clone(), S_OK),
                 OPC_PROPERTY_QUALITY => (
-                    VT_I2,
+                    VT_I2.0,
                     "Quality",
                     if with_values {
                         variant_i2(read_q.cast_signed())
@@ -201,7 +196,7 @@ pub fn property_values(
                     S_OK,
                 ),
                 OPC_PROPERTY_ACCESS_RIGHTS => (
-                    VT_I4,
+                    VT_I4.0,
                     "Access Rights",
                     if with_values {
                         variant_i4(rights)
@@ -270,10 +265,10 @@ mod tests {
         let props = property_values(&ds, "Random.Int4", &[], true);
         assert_eq!(props.len(), 4);
         assert_eq!(props[0].id, OPC_PROPERTY_DATATYPE);
-        assert_eq!(props[0].vt, VT_I2);
+        assert_eq!(props[0].vt, VT_I2.0);
         assert_eq!(props[1].id, OPC_PROPERTY_VALUE);
-        assert_eq!(props[2].vt, VT_I2);
-        assert_eq!(props[3].vt, VT_I4);
+        assert_eq!(props[2].vt, VT_I2.0);
+        assert_eq!(props[3].vt, VT_I4.0);
         assert!(props.iter().all(|p| p.hr.is_ok()), "已知 item 应全部 S_OK");
         // 不带值：仍返回 4 条元数据。
         assert_eq!(property_values(&ds, "Random.Int4", &[], false).len(), 4);

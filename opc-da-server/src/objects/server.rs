@@ -324,16 +324,22 @@ impl IOPCServer_Impl for ServerObj_Impl {
                 return Err(E_NOINTERFACE.into());
             }
             // 注册 group：server 持 group_unk（client 释放后仍存活到 RemoveGroup）。
-            // public group 注册表由 server 登记（registry 持 group 的 AddRef）；group 侧
-            // `MoveToPublic` 只翻转自己的 public 标志，不反向引用 server。
-            crate::objects::public_groups::register(sched_key, name, group_unk.clone());
-            inner.groups.insert(h, group_unk);
+            // `clone` 留给 inner.groups，原值随后给 public 注册表（registry 持 AddRef）。
+            inner.groups.insert(h, group_unk.clone());
             inner.group_inners.insert(h, inner_arc);
             inner.group_keys.insert(h, sched_key);
+            tracing::debug!(
+                method = "AddGroup",
+                result = "ok",
+                h_server_group = h,
+                client = %inner.client_name
+            );
             drop(inner);
+            // public group 注册表登记放锁外：registry 是独立锁，避免 inner → registry 嵌套
+            //（保持「一次只持一把锁」；group 侧 `MoveToPublic` 只翻自己的标志，不反向引用 server）。
+            crate::objects::public_groups::register(sched_key, name, group_unk);
             // SAFETY: phservergroup 非空（上面校验）；h 为 u32 副本，锁已释放仍有效。
             unsafe { *phservergroup = h };
-            tracing::debug!(method = "AddGroup", result = "ok", h_server_group = h);
         }
         // SAFETY: raw 非 null（上面校验）；from_raw 包成 IUnknown，ABI 指向 riid vtable。
         let requested = unsafe { IUnknown::from_raw(raw) };

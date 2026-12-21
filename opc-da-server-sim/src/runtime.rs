@@ -5,13 +5,8 @@ use std::path::Path;
 use opc_da_client::bindings::da::{CATID_OPCDAServer10, CATID_OPCDAServer20, CATID_OPCDAServer30};
 use opc_da_server::class_factory::Factory;
 use opc_da_server::data_source::DataSource;
-use opc_da_server::objects::scheduler;
 use opc_da_server::registry::{ServerRegistration, register, unregister};
-use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, CoIncrementMTAUsage, CoInitializeSecurity, CoRegisterClassObject,
-    CoResumeClassObjects, CoRevokeClassObject, EOAC_NONE, IClassFactory, REGCLS_MULTIPLEUSE,
-    REGCLS_SUSPENDED, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IDENTIFY,
-};
+use windows::Win32::System::Com::IClassFactory;
 use windows::core::{GUID, Interface, Result};
 
 use crate::data_source::SimDataSource;
@@ -99,55 +94,31 @@ pub fn exe_dir() -> std::path::PathBuf {
 
 pub fn run_server() -> Result<()> {
     let count = read_count();
-    // SAFETY: 标准 EXE server 启动序列（复制 opc-da-server/src/bin/opc-da-server.rs:83-119）。
-    unsafe {
-        CoIncrementMTAUsage()?;
-        let workers = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-        scheduler::init(workers);
-        // SAFETY: CoInitializeSecurity 在 COM 初始化后 + 首次激活前调；cauthn=-1 让 COM 选认证服务。
-        CoInitializeSecurity(
-            None,
-            -1,
-            None,
-            None,
-            RPC_C_AUTHN_LEVEL_CONNECT,
-            RPC_C_IMP_LEVEL_IDENTIFY,
-            None,
-            EOAC_NONE,
-            None,
-        )?;
-        let ds: std::sync::Arc<dyn DataSource> = std::sync::Arc::new(SimDataSource::new(count));
-        let factory: IClassFactory = Factory::new(ds).into();
-        let cookie = CoRegisterClassObject(
-            &CLSID_OPC_DA_SIM,
-            &factory,
-            CLSCTX_LOCAL_SERVER,
-            REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED,
-        )?;
-        CoResumeClassObjects()?;
-        // 区分 SCM 启动（-Embedding，client 连接触发）vs 手动启动（终端跑）。多实例诊断用。
-        let launched_by_scm = std::env::args()
-            .any(|a| a.eq_ignore_ascii_case("-Embedding") || a.eq_ignore_ascii_case("/Embedding"));
-        tracing::info!(
-            "opc-da-server-sim: serving (ProgID={}, {} tags, count={}, pid={}, launched_by={}, Ctrl+C 退出)",
-            PROG_ID,
-            8 * count + 1,
-            count,
-            std::process::id(),
-            if launched_by_scm { "SCM" } else { "manual" }
-        );
-        tracing::info!(
-            "详细日志: {}\\logs\\opc-da-server-sim.log（debug 级，每日滚动）",
-            exe_dir().display()
-        );
-        // 优雅关停：console 控制事件置标志 → 广播 IOPCShutdown → 撤销类对象。
-        opc_da_server::shutdown::install_ctrl_handler();
-        opc_da_server::shutdown::wait_for_shutdown();
-        tracing::info!("opc-da-server-sim: shutting down (notifying clients)");
-        opc_da_server::objects::notify_all_shutdown("opc-da-server-sim shutting down");
-        CoRevokeClassObject(cookie)?;
-        Ok(())
-    }
+    let ds: std::sync::Arc<dyn DataSource> = std::sync::Arc::new(SimDataSource::new(count));
+    let factory: IClassFactory = Factory::new(ds).into();
+    // 区分 SCM 启动（-Embedding，client 连接触发）vs 手动启动（终端跑）。多实例诊断用。
+    let launched_by_scm = std::env::args()
+        .any(|a| a.eq_ignore_ascii_case("-Embedding") || a.eq_ignore_ascii_case("/Embedding"));
+    opc_da_server::runtime::serve(
+        CLSID_OPC_DA_SIM,
+        &factory,
+        "opc-da-server-sim shutting down",
+        || {
+            tracing::info!(
+                "opc-da-server-sim: serving (ProgID={}, {} tags, count={}, pid={}, launched_by={}, Ctrl+C 退出)",
+                PROG_ID,
+                8 * count + 1,
+                count,
+                std::process::id(),
+                if launched_by_scm { "SCM" } else { "manual" }
+            );
+            tracing::info!(
+                "详细日志: {}\\logs\\opc-da-server-sim.log（debug 级，每日滚动）",
+                exe_dir().display()
+            );
+        },
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
