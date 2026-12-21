@@ -100,6 +100,8 @@ if ((Test-ProgIdRegistered "opc-da-rs.Server.1") -and (Test-ProgIdRegistered "op
 }
 
 Invoke-Gate -GateName "End-to-End Client Test (32 probes)" -Command "cargo run -p opc-da-client-test"
+# DA 2.0/3.0 接口方法覆盖矩阵：raw COM 逐一调用 75 个接口方法（含回调/枚举器）。
+Invoke-Gate -GateName "DA 2.0/3.0 Interface Matrix (75 probes)" -Command "cargo run -p opc-da-client-test -- matrix"
 taskkill /F /IM opc-da-server.exe 2>$null | Out-Null
 taskkill /F /IM opc-da-server-sim.exe 2>$null | Out-Null
 

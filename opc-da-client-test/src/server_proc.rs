@@ -3,8 +3,11 @@
 //! e2e/stress 模式用它启动指定数据源的 server 实例（SCM 因子进程已
 //! `CoRegisterClassObject` 而路由到它，client 经 ProgID 连入）。
 
-use std::io::{BufRead, BufReader};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -12,6 +15,7 @@ use anyhow::{Context, Result};
 /// server 子进程句柄。`Drop` 自动 kill + wait（防泄漏）。
 pub struct ServerChild {
     child: Child,
+    log_path: PathBuf,
 }
 
 impl ServerChild {
@@ -19,6 +23,9 @@ impl ServerChild {
     ///
     /// - `datasource`：`sim` / `generated`
     /// - `plants`/`lines`/`sensors`：GeneratedDataSource 规模（sim 时忽略）
+    ///
+    /// 就绪后把 stderr 剩余输出持续写入 `target/stress-logs/server-<pid>.log`
+    ///（panic / tracing 日志不丢失；此前读完 serving 即丢弃，崩溃现场无从查证）。
     pub fn spawn(
         server_exe: &str,
         datasource: &str,
@@ -31,6 +38,7 @@ impl ServerChild {
             .env("OPC_DA_GEN_PLANTS", plants.to_string())
             .env("OPC_DA_GEN_LINES", lines.to_string())
             .env("OPC_DA_GEN_SENSORS", sensors.to_string())
+            .env("RUST_BACKTRACE", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -56,13 +64,50 @@ impl ServerChild {
                 break;
             }
         }
-        Ok(Self { child })
+
+        // 持续排空 stderr → 日志文件（线程由子进程退出/管道关闭自然结束）。
+        let log_path = server_log_path(child.id());
+        if let Some(dir) = log_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let log_path_for_thread = log_path.clone();
+        thread::spawn(move || {
+            let Ok(mut file) = File::create(&log_path_for_thread) else {
+                // 无法写日志时仍继续排空管道，避免 server 因 stderr 满而阻塞。
+                let mut sink = String::new();
+                loop {
+                    sink.clear();
+                    match reader.read_line(&mut sink) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                return;
+            };
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let _ = file.write_all(line.as_bytes());
+                        let _ = file.flush();
+                    }
+                }
+            }
+        });
+
+        Ok(Self { child, log_path })
     }
 
     /// server 进程 PID（P4.2 读指标用）。
-    #[allow(dead_code)] // P4.2 stress 读指标用
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// server stderr 落盘路径（含 panic 栈 / tracing 日志）。
+    pub fn log_path(&self) -> &Path {
+        &self.log_path
     }
 }
 
@@ -71,6 +116,13 @@ impl Drop for ServerChild {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// server 日志路径：`target/stress-logs/server-<pid>.log`。
+fn server_log_path(pid: u32) -> PathBuf {
+    PathBuf::from("target")
+        .join("stress-logs")
+        .join(format!("server-{pid}.log"))
 }
 
 /// 解析 server.exe 路径：env `OPC_DA_SERVER_EXE` > 默认 `target/debug/opc-da-server.exe`。
@@ -84,10 +136,7 @@ pub fn sim_exe_path() -> String {
     std::env::var("OPC_DA_SIM_EXE").unwrap_or_else(|_| "target/debug/opc-da-server-sim.exe".into())
 }
 
-/// 读 server 子进程指标：`(handle 数, 工作集 RSS 字节)`。
-///
-/// handle 数近似线程/资源压力；RSS = 物理内存。Windows API 经 PID 打开进程读。
-#[cfg(windows)]
+/// 读进程指标：`(handle 数, 工作集 RSS 字节)`。
 #[allow(clippy::cast_possible_truncation)] // size_of usize→u32（cb 字段 API 契约）
 pub fn read_server_metrics(pid: u32) -> Result<(u32, usize)> {
     use windows::Win32::Foundation::CloseHandle;
@@ -96,8 +145,7 @@ pub fn read_server_metrics(pid: u32) -> Result<(u32, usize)> {
         GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    // SAFETY: OpenProcess/GetProcessHandleCount/GetProcessMemoryInfo/CloseHandle 为 Windows API；
-    // pid 来自 server.pid()（活进程）；pmc zeroed + cb 设 size（API 契约）；句柄 CloseHandle 释放。
+    // SAFETY: Windows API；pid 来自 server.pid()/自身进程；句柄 CloseHandle 释放。
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
             .map_err(|e| anyhow::anyhow!("OpenProcess({pid}): {e}"))?;

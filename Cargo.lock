@@ -2288,6 +2288,7 @@ dependencies = [
  "opc-da-client",
  "tokio",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
