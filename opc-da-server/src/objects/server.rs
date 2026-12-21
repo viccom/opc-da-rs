@@ -1473,13 +1473,13 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
         let item_id = pwstr_to_string(PWSTR(szitemid.as_ptr().cast_mut()));
         // SAFETY: pszcontinuationpoint 非空（上面校验）。
         let cp_in = unsafe { *pszcontinuationpoint };
-        // 解析续点（server 拥有该串的生命周期：读完即释放）。
+        // 解析续点：**先校验、后释放**——非法续点直接拒绝，不动 out 槽也不释放原串
+        //（若先 free 再报错，out 槽会残留悬垂指针，client 重试/释放即 double free）。
+        // 旧续点只在成功路径末尾释放（所有权在 server）。
         let start = if cp_in.is_null() {
             0
         } else {
             let cp = pwstr_to_string(cp_in);
-            // SAFETY: cp_in 由本 server 先前经 CoTaskMemAlloc 分配，所有权在 server。
-            unsafe { CoTaskMemFree(Some(cp_in.0.cast())) };
             match crate::objects::browse_da3::parse_continuation(&cp) {
                 Some((id, offset)) if id == item_id => offset,
                 _ => return Err(Error::from(E_INVALIDARG)),
@@ -1510,6 +1510,17 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
         let with_values = breturnpropertyvalues.as_bool();
         let page = &elements[start..end];
         let n = page.len();
+        // 续点串在分配元素数组之前准备：分配失败直接 OOM（避免 bMoreElements=TRUE 却无续点）。
+        let cp_out = if more {
+            let encoded = crate::objects::browse_da3::encode_continuation(&item_id, end);
+            let p = alloc_wide_str(&encoded);
+            if p.is_null() {
+                return Err(Error::from(E_OUTOFMEMORY));
+            }
+            p
+        } else {
+            PWSTR::null()
+        };
         let arr = if n == 0 {
             core::ptr::null_mut()
         } else {
@@ -1534,6 +1545,9 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
                 // 回滚：本轮串 + 之前元素（含属性块）+ 数组。
                 // SAFETY: i 个元素已完整写入；数组由本函数分配。
                 unsafe {
+                    if !cp_out.is_null() {
+                        CoTaskMemFree(Some(cp_out.0.cast()));
+                    }
                     if !name.is_null() {
                         CoTaskMemFree(Some(name.0.cast()));
                     }
@@ -1559,6 +1573,9 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
             if props.hrErrorID == E_OUTOFMEMORY {
                 // SAFETY: 同上回滚路径（name/id 已分配，需一并释放）。
                 unsafe {
+                    if !cp_out.is_null() {
+                        CoTaskMemFree(Some(cp_out.0.cast()));
+                    }
                     CoTaskMemFree(Some(name.0.cast()));
                     CoTaskMemFree(Some(id.0.cast()));
                     for k in 0..i {
@@ -1589,14 +1606,12 @@ impl IOPCBrowse_Impl for ServerObj_Impl {
                 );
             }
         }
-        let cp_out = if more {
-            let encoded = crate::objects::browse_da3::encode_continuation(&item_id, end);
-            alloc_wide_str(&encoded)
-        } else {
-            PWSTR::null()
-        };
-        // SAFETY: 4 个 out 指针非空（上面校验）。
+        // 成功路径：释放旧续点（server 拥有其生命周期）并写出新值。
+        // SAFETY: 4 个 out 指针非空（上面校验）；cp_in 若非 null 由本 server 先前分配。
         unsafe {
+            if !cp_in.is_null() {
+                CoTaskMemFree(Some(cp_in.0.cast()));
+            }
             *pszcontinuationpoint = cp_out;
             *pbmoreelements = BOOL::from(more);
             *pdwcount = u32::try_from(n).unwrap_or(u32::MAX);
@@ -2682,5 +2697,49 @@ mod tests {
             assert!((*status).dwBandWidth > 0, "带宽估算应 > 0");
             CoTaskMemFree(Some(status.cast()));
         }
+    }
+
+    /// B1：非法续点被拒绝（E_INVALIDARG）且 out 槽保持原指针（不提前释放 → 无悬垂）。
+    #[test]
+    fn browse_invalid_continuation_rejected_without_freeing() {
+        use opc_da_client::bindings::da::{IOPCBrowse, OPC_BROWSE_FILTER_ITEMS};
+        let b: IOPCBrowse = ServerObj::new().into();
+        // 构造一个合法分配的"旧续点"串（内容非法，解析必失败）。
+        let bogus = wide("not-a-continuation");
+        // SAFETY: CoTaskMemAlloc 分配 bogus.len()*2 字节。
+        let mem =
+            unsafe { windows::Win32::System::Com::CoTaskMemAlloc(bogus.len() * 2) }.cast::<u16>();
+        assert!(!mem.is_null());
+        // SAFETY: mem 刚分配足够空间；拷贝宽串。
+        unsafe { std::ptr::copy_nonoverlapping(bogus.as_ptr(), mem, bogus.len()) };
+        let original = PWSTR(mem);
+        let mut cp = original;
+        let mut more = BOOL::default();
+        let mut count = 0u32;
+        let mut elems: *mut tagOPCBROWSEELEMENT = core::ptr::null_mut();
+        // SAFETY: b 同进程；cp 指向本测试分配的内存；其余 out 指针有效。
+        let err = unsafe {
+            b.Browse(
+                PCWSTR::null(),
+                &raw mut cp,
+                2,
+                OPC_BROWSE_FILTER_ITEMS,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                false,
+                false,
+                &[],
+                &raw mut more,
+                &raw mut count,
+                &raw mut elems,
+            )
+        }
+        .expect_err("非法续点应被拒");
+        assert_eq!(err.code(), E_INVALIDARG);
+        // out 槽未被改写/释放：仍等于传入指针。
+        assert_eq!(cp.0, original.0, "非法续点时不得改写 out 槽");
+        // 测试释放一次（若 server 已提前释放，这里会 double free）。
+        // SAFETY: 指针由本测试分配且未被 server 释放。
+        unsafe { CoTaskMemFree(Some(cp.0.cast())) };
     }
 }

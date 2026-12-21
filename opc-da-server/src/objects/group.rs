@@ -797,10 +797,8 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
         prequesteddatatypes: *const u16,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
+        require_in_ptr(dwcount, prequesteddatatypes, pperrors)?;
         let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && prequesteddatatypes.is_null() {
-            return Err(Error::from(E_POINTER));
-        }
         tracing::debug!(method = "SetDatatypes", count = n);
         let inner = locked(&self.inner);
         for i in 0..n {
@@ -932,6 +930,19 @@ fn prealloc_item_results(
         *pperrors = errors_ptr;
     }
     Ok(n)
+}
+
+/// 校验 `dwcount > 0` 时必需的额外 in 指针；失败时把 `*pperrors` 置 null（防 client 读垃圾）
+/// 并直接返回 `E_POINTER`——必须在 `prealloc_errors` **之前**调用，否则已分配的数组会泄漏。
+fn require_in_ptr<T>(dwcount: u32, ptr: *const T, pperrors: *mut *mut HRESULT) -> Result<()> {
+    if dwcount > 0 && ptr.is_null() {
+        if !pperrors.is_null() {
+            // SAFETY: 调用方 out 指针（非 null）。
+            unsafe { *pperrors = core::ptr::null_mut() };
+        }
+        return Err(Error::from(E_POINTER));
+    }
+    Ok(())
 }
 
 /// `RemoveItems` / `SetActiveState` / `SetClientHandles` 公共前置：校验 + 分配 `HRESULT[]`。
@@ -1562,10 +1573,8 @@ impl IOPCSyncIO2_Impl for GroupObj_Impl {
         pitemvqt: *const tagOPCITEMVQT,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
+        require_in_ptr(dwcount, pitemvqt, pperrors)?;
         let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && pitemvqt.is_null() {
-            return Err(Error::from(E_POINTER));
-        }
         tracing::debug!(method = "SyncIO2::WriteVQT", count = n);
         let lookups: Vec<Option<Arc<str>>> = {
             let inner = locked(&self.inner);
@@ -1708,10 +1717,9 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
         pdwcancelid: *mut u32,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
+        require_in_ptr(dwcount, pitemvalues, pperrors)?;
+        require_in_ptr(dwcount, pdwcancelid, pperrors)?;
         let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && pitemvalues.is_null() {
-            return Err(Error::from(E_POINTER));
-        }
         tracing::debug!(
             method = "AsyncIO2::Write",
             count = n,
@@ -1723,9 +1731,6 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
                 unsafe { *pdwcancelid = 0 };
             }
             return Ok(());
-        }
-        if pdwcancelid.is_null() {
-            return Err(Error::from(E_POINTER));
         }
         // 锁内查表（同 SyncIO::Write），写在锁外。
         let lookups: Vec<(u32, Option<Arc<str>>)> = {
@@ -1863,10 +1868,8 @@ impl IOPCItemDeadbandMgt_Impl for GroupObj_Impl {
         ppercentdeadband: *const f32,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
+        require_in_ptr(dwcount, ppercentdeadband, pperrors)?;
         let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && ppercentdeadband.is_null() {
-            return Err(Error::from(E_POINTER));
-        }
         tracing::debug!(method = "SetItemDeadband", count = n);
         let mut inner = locked(&self.inner);
         for i in 0..n {
@@ -1874,8 +1877,13 @@ impl IOPCItemDeadbandMgt_Impl for GroupObj_Impl {
             let (h, pct) = unsafe { (*phserver.add(i), *ppercentdeadband.add(i)) };
             let hr = match inner.items.get_mut(&h) {
                 Some(entry) => {
-                    entry.deadband = Some(pct.clamp(0.0, 100.0));
-                    S_OK
+                    // NaN 不是合法百分比（clamp 对 NaN 仍返回 NaN）→ 逐项拒绝。
+                    if pct.is_nan() {
+                        E_INVALIDARG
+                    } else {
+                        entry.deadband = Some(pct.clamp(0.0, 100.0));
+                        S_OK
+                    }
                 }
                 None => E_INVALIDARG,
             };
@@ -2025,10 +2033,9 @@ impl IOPCAsyncIO3_Impl for GroupObj_Impl {
         pdwcancelid: *mut u32,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
+        require_in_ptr(dwcount, pitemvqt, pperrors)?;
+        require_in_ptr(dwcount, pdwcancelid, pperrors)?;
         let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && pitemvqt.is_null() {
-            return Err(Error::from(E_POINTER));
-        }
         tracing::debug!(
             method = "AsyncIO3::WriteVQT",
             count = n,
@@ -2040,9 +2047,6 @@ impl IOPCAsyncIO3_Impl for GroupObj_Impl {
                 unsafe { *pdwcancelid = 0 };
             }
             return Ok(());
-        }
-        if pdwcancelid.is_null() {
-            return Err(Error::from(E_POINTER));
         }
         let lookups: Vec<(u32, Option<Arc<str>>)> = {
             let inner = locked(&self.inner);
@@ -2098,44 +2102,63 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
         ppdwrevisedsamplingrate: *mut *mut u32,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
-        let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && (pdwrequestedsamplingrate.is_null() || ppdwrevisedsamplingrate.is_null()) {
-            return Err(Error::from(E_POINTER));
-        }
-        if n == 0 {
-            if !ppdwrevisedsamplingrate.is_null() {
-                // SAFETY: 调用方 out 指针；空操作写 null。
-                unsafe { *ppdwrevisedsamplingrate = core::ptr::null_mut() };
+        let null_out = || {
+            // SAFETY: 调用方 out 指针（可能 null）。
+            unsafe {
+                if !ppdwrevisedsamplingrate.is_null() {
+                    *ppdwrevisedsamplingrate = core::ptr::null_mut();
+                }
+                if !pperrors.is_null() {
+                    *pperrors = core::ptr::null_mut();
+                }
             }
+        };
+        if dwcount == 0 {
+            null_out();
             return Ok(());
         }
-        // SAFETY: CoTaskMemAlloc revised[n]（checked_mul 防 32 位溢出）。
-        let revised_ptr = unsafe {
-            CoTaskMemAlloc(size_of::<u32>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<u32>()
-        };
-        if revised_ptr.is_null() {
-            return Err(Error::from(E_OUTOFMEMORY));
+        if phserver.is_null()
+            || pdwrequestedsamplingrate.is_null()
+            || ppdwrevisedsamplingrate.is_null()
+            || pperrors.is_null()
+        {
+            null_out();
+            return Err(Error::from(E_POINTER));
         }
-        // SAFETY: ppdwrevisedsamplingrate 非空（上面校验）。
-        unsafe { *ppdwrevisedsamplingrate = revised_ptr };
+        let n = dwcount as usize;
+        // SAFETY: 两段 checked_mul 分配；任一失败释放已分配部分。
+        unsafe {
+            let revised_ptr =
+                CoTaskMemAlloc(size_of::<u32>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<u32>();
+            let errors_ptr =
+                CoTaskMemAlloc(size_of::<HRESULT>().checked_mul(n).ok_or(E_OUTOFMEMORY)?)
+                    .cast::<HRESULT>();
+            if revised_ptr.is_null() || errors_ptr.is_null() {
+                CoTaskMemFree(Some(revised_ptr.cast()));
+                CoTaskMemFree(Some(errors_ptr.cast()));
+                return Err(Error::from(E_OUTOFMEMORY));
+            }
+            *ppdwrevisedsamplingrate = revised_ptr;
+            *pperrors = errors_ptr;
+        }
         tracing::debug!(method = "SetItemSamplingRate", count = n);
         let mut inner = locked(&self.inner);
         for i in 0..n {
-            // SAFETY: phserver / pdwrequestedsamplingrate 各含 dwcount 项；revised 数组 n 槽；i < n。
+            // SAFETY: phserver / pdwrequestedsamplingrate 各含 dwcount 项；out 数组各 n 槽；i < n。
             let (h, requested) = unsafe { (*phserver.add(i), *pdwrequestedsamplingrate.add(i)) };
             let hr = match inner.items.get_mut(&h) {
                 Some(entry) => {
                     entry.sampling_rate_ms = (requested != 0).then_some(requested);
-                    // SAFETY: revised 数组含 n 槽；i < n。
+                    // SAFETY: out 数组含 n 槽；i < n。
                     unsafe {
-                        *revised_ptr.add(i) = requested;
+                        *(*ppdwrevisedsamplingrate).add(i) = requested;
                     }
                     S_OK
                 }
                 None => {
                     // SAFETY: 同上。
                     unsafe {
-                        *revised_ptr.add(i) = 0;
+                        *(*ppdwrevisedsamplingrate).add(i) = 0;
                     }
                     E_INVALIDARG
                 }
@@ -2157,39 +2180,54 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
         ppdwsamplingrate: *mut *mut u32,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
-        let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && ppdwsamplingrate.is_null() {
-            return Err(Error::from(E_POINTER));
-        }
-        if n == 0 {
-            if !ppdwsamplingrate.is_null() {
-                // SAFETY: 调用方 out 指针；空操作写 null。
-                unsafe { *ppdwsamplingrate = core::ptr::null_mut() };
+        let null_out = || {
+            // SAFETY: 调用方 out 指针（可能 null）。
+            unsafe {
+                if !ppdwsamplingrate.is_null() {
+                    *ppdwsamplingrate = core::ptr::null_mut();
+                }
+                if !pperrors.is_null() {
+                    *pperrors = core::ptr::null_mut();
+                }
             }
+        };
+        if dwcount == 0 {
+            null_out();
             return Ok(());
         }
-        // SAFETY: CoTaskMemAlloc rates[n]（checked_mul 防溢出）。
-        let rates_ptr = unsafe {
-            CoTaskMemAlloc(size_of::<u32>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<u32>()
-        };
-        if rates_ptr.is_null() {
-            return Err(Error::from(E_OUTOFMEMORY));
+        if phserver.is_null() || ppdwsamplingrate.is_null() || pperrors.is_null() {
+            null_out();
+            return Err(Error::from(E_POINTER));
         }
-        // SAFETY: ppdwsamplingrate 非空（上面校验）。
-        unsafe { *ppdwsamplingrate = rates_ptr };
+        let n = dwcount as usize;
+        // SAFETY: 两段 checked_mul 分配；任一失败释放已分配部分。
+        unsafe {
+            let rates_ptr =
+                CoTaskMemAlloc(size_of::<u32>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<u32>();
+            let errors_ptr =
+                CoTaskMemAlloc(size_of::<HRESULT>().checked_mul(n).ok_or(E_OUTOFMEMORY)?)
+                    .cast::<HRESULT>();
+            if rates_ptr.is_null() || errors_ptr.is_null() {
+                CoTaskMemFree(Some(rates_ptr.cast()));
+                CoTaskMemFree(Some(errors_ptr.cast()));
+                return Err(Error::from(E_OUTOFMEMORY));
+            }
+            *ppdwsamplingrate = rates_ptr;
+            *pperrors = errors_ptr;
+        }
         let inner = locked(&self.inner);
         for i in 0..n {
-            // SAFETY: phserver 含 dwcount 项；rates 数组 n 槽；i < n。
+            // SAFETY: phserver 含 dwcount 项；out 数组各 n 槽；i < n。
             let h = unsafe { *phserver.add(i) };
             // SAFETY: 同上。
             unsafe {
                 match inner.items.get(&h) {
                     Some(entry) => {
-                        *rates_ptr.add(i) = entry.sampling_rate_ms.unwrap_or(0);
+                        *(*ppdwsamplingrate).add(i) = entry.sampling_rate_ms.unwrap_or(0);
                         *(*pperrors).add(i) = S_OK;
                     }
                     None => {
-                        *rates_ptr.add(i) = 0;
+                        *(*ppdwsamplingrate).add(i) = 0;
                         *(*pperrors).add(i) = E_INVALIDARG;
                     }
                 }
@@ -2239,10 +2277,8 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
         pbenable: *const BOOL,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
+        require_in_ptr(dwcount, pbenable, pperrors)?;
         let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && pbenable.is_null() {
-            return Err(Error::from(E_POINTER));
-        }
         tracing::debug!(method = "SetItemBufferEnable", count = n);
         let mut inner = locked(&self.inner);
         for i in 0..n {
@@ -2272,39 +2308,54 @@ impl IOPCItemSamplingMgt_Impl for GroupObj_Impl {
         ppbenable: *mut *mut BOOL,
         pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
-        let n = prealloc_errors(dwcount, phserver, pperrors)?;
-        if n > 0 && ppbenable.is_null() {
-            return Err(Error::from(E_POINTER));
-        }
-        if n == 0 {
-            if !ppbenable.is_null() {
-                // SAFETY: 调用方 out 指针；空操作写 null。
-                unsafe { *ppbenable = core::ptr::null_mut() };
+        let null_out = || {
+            // SAFETY: 调用方 out 指针（可能 null）。
+            unsafe {
+                if !ppbenable.is_null() {
+                    *ppbenable = core::ptr::null_mut();
+                }
+                if !pperrors.is_null() {
+                    *pperrors = core::ptr::null_mut();
+                }
             }
+        };
+        if dwcount == 0 {
+            null_out();
             return Ok(());
         }
-        // SAFETY: CoTaskMemAlloc flags[n]（checked_mul 防溢出）。
-        let flags_ptr = unsafe {
-            CoTaskMemAlloc(size_of::<BOOL>().checked_mul(n).ok_or(E_OUTOFMEMORY)?).cast::<BOOL>()
-        };
-        if flags_ptr.is_null() {
-            return Err(Error::from(E_OUTOFMEMORY));
+        if phserver.is_null() || ppbenable.is_null() || pperrors.is_null() {
+            null_out();
+            return Err(Error::from(E_POINTER));
         }
-        // SAFETY: ppbenable 非空（上面校验）。
-        unsafe { *ppbenable = flags_ptr };
+        let n = dwcount as usize;
+        // SAFETY: 两段 checked_mul 分配；任一失败释放已分配部分。
+        unsafe {
+            let flags_ptr = CoTaskMemAlloc(size_of::<BOOL>().checked_mul(n).ok_or(E_OUTOFMEMORY)?)
+                .cast::<BOOL>();
+            let errors_ptr =
+                CoTaskMemAlloc(size_of::<HRESULT>().checked_mul(n).ok_or(E_OUTOFMEMORY)?)
+                    .cast::<HRESULT>();
+            if flags_ptr.is_null() || errors_ptr.is_null() {
+                CoTaskMemFree(Some(flags_ptr.cast()));
+                CoTaskMemFree(Some(errors_ptr.cast()));
+                return Err(Error::from(E_OUTOFMEMORY));
+            }
+            *ppbenable = flags_ptr;
+            *pperrors = errors_ptr;
+        }
         let inner = locked(&self.inner);
         for i in 0..n {
-            // SAFETY: phserver 含 dwcount 项；flags 数组 n 槽；i < n。
+            // SAFETY: phserver 含 dwcount 项；out 数组各 n 槽；i < n。
             let h = unsafe { *phserver.add(i) };
             // SAFETY: 同上。
             unsafe {
                 match inner.items.get(&h) {
                     Some(entry) => {
-                        *flags_ptr.add(i) = BOOL::from(entry.buffer_enabled);
+                        *(*ppbenable).add(i) = BOOL::from(entry.buffer_enabled);
                         *(*pperrors).add(i) = S_OK;
                     }
                     None => {
-                        *flags_ptr.add(i) = BOOL::from(false);
+                        *(*ppbenable).add(i) = BOOL::from(false);
                         *(*pperrors).add(i) = E_INVALIDARG;
                     }
                 }
@@ -4291,6 +4342,126 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             assert!(got, "未取消成功的 Refresh2 应投递 OnDataChange");
+        }
+    }
+
+    // ── B 类修复回归 ──────────────────────────────────────────────────────
+
+    /// B2/B3：额外 in 指针缺失时返回 E_POINTER，且不写出（泄漏）任何 out 数组。
+    #[test]
+    fn missing_required_in_pointers_leave_out_null() {
+        let g = new_group();
+        let h = add_item_raw(&g, "Random.Int4", 1);
+        let handles = [h];
+        // SAFETY: 下面各调用均传 null 的必需 in 指针（应被拒）；out 指针有效。
+        unsafe {
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let r = g.SetDatatypes(1, handles.as_ptr(), core::ptr::null(), &raw mut errs);
+            assert!(r.is_err());
+            assert!(errs.is_null(), "SetDatatypes: 失败时 pperrors 应置 null");
+
+            let sync2: IOPCSyncIO2 = g.cast().expect("QI IOPCSyncIO2");
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let r = sync2.WriteVQT(1, handles.as_ptr(), core::ptr::null(), &raw mut errs);
+            assert!(r.is_err());
+            assert!(errs.is_null(), "WriteVQT: 失败时 pperrors 应置 null");
+
+            let async2: IOPCAsyncIO2 = g.cast().expect("QI IOPCAsyncIO2");
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let mut cancel = 0u32;
+            let r = async2.Write(
+                1,
+                handles.as_ptr(),
+                core::ptr::null(),
+                7,
+                &raw mut cancel,
+                &raw mut errs,
+            );
+            assert!(r.is_err());
+            assert!(errs.is_null(), "AsyncIO2::Write: 失败时 pperrors 应置 null");
+
+            let aio3: IOPCAsyncIO3 = g.cast().expect("QI IOPCAsyncIO3");
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let mut cancel = 0u32;
+            let r = aio3.WriteVQT(
+                1,
+                handles.as_ptr(),
+                core::ptr::null(),
+                8,
+                &raw mut cancel,
+                &raw mut errs,
+            );
+            assert!(r.is_err());
+            assert!(
+                errs.is_null(),
+                "AsyncIO3::WriteVQT: 失败时 pperrors 应置 null"
+            );
+
+            let db: IOPCItemDeadbandMgt = g.cast().expect("QI IOPCItemDeadbandMgt");
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let r = db.SetItemDeadband(1, handles.as_ptr(), core::ptr::null(), &raw mut errs);
+            assert!(r.is_err());
+            assert!(errs.is_null(), "SetItemDeadband: 失败时 pperrors 应置 null");
+
+            let sm: IOPCItemSamplingMgt = g.cast().expect("QI IOPCItemSamplingMgt");
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let mut revised: *mut u32 = core::ptr::null_mut();
+            let r = sm.SetItemSamplingRate(
+                1,
+                handles.as_ptr(),
+                core::ptr::null(),
+                &raw mut revised,
+                &raw mut errs,
+            );
+            assert!(r.is_err());
+            assert!(errs.is_null() && revised.is_null());
+
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let r =
+                sm.GetItemSamplingRate(1, handles.as_ptr(), core::ptr::null_mut(), &raw mut errs);
+            assert!(r.is_err());
+            assert!(errs.is_null());
+
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let r = sm.SetItemBufferEnable(1, handles.as_ptr(), core::ptr::null(), &raw mut errs);
+            assert!(r.is_err());
+            assert!(errs.is_null());
+
+            let mut errs: *mut HRESULT = core::ptr::null_mut();
+            let r =
+                sm.GetItemBufferEnable(1, handles.as_ptr(), core::ptr::null_mut(), &raw mut errs);
+            assert!(r.is_err());
+            assert!(errs.is_null());
+        }
+    }
+
+    /// B6：NaN deadband 被逐项拒绝（E_INVALIDARG），不写入。
+    #[test]
+    fn item_deadband_rejects_nan() {
+        let g = new_group();
+        let h = add_item_raw(&g, "Random.Int4", 1);
+        let db: IOPCItemDeadbandMgt = g.cast().expect("QI IOPCItemDeadbandMgt");
+        let pcts = [f32::NAN];
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: g 同进程；数组/out 指针有效。
+        unsafe {
+            db.SetItemDeadband(1, [h].as_ptr(), pcts.as_ptr(), &raw mut errs)
+                .expect("SetItemDeadband");
+            assert_eq!(*errs, E_INVALIDARG, "NaN 应被拒");
+            CoTaskMemFree(Some(errs.cast()));
+        }
+        let mut got: *mut f32 = core::ptr::null_mut();
+        let mut errs2: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            db.GetItemDeadband(1, [h].as_ptr(), &raw mut got, &raw mut errs2)
+                .expect("GetItemDeadband");
+            assert!(
+                (*got - 0.0).abs() < f32::EPSILON,
+                "NaN 不应写入（仍为 group 值）"
+            );
+            CoTaskMemFree(Some(got.cast()));
+            CoTaskMemFree(Some(errs2.cast()));
         }
     }
 }
