@@ -23,10 +23,14 @@ target/
 # Editor / IDE
 .vscode/
 .idea/
+.openidea/
 .vs/
 *.swp
 *.swo
 *.user
+
+# Local crash/debug artifacts
+.crash-dumps/
 
 # Temporary / Backup
 **/*.rs.bk
