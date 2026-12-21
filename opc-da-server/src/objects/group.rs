@@ -1,17 +1,25 @@
 //! Group 对象。
 //!
-//! [`GroupObj`] 实现 `IOPCItemMgt` + `IOPCSyncIO` + `IOPCGroupStateMgt` + `IConnectionPointContainer`
-//! （`FindConnectionPoint` 已实装；`EnumConnectionPoints` 暂 `E_NOTIMPL`）+ `IOPCAsyncIO2`（Refresh2
-//! 已实装；Read/Write/Cancel2/SetEnable/GetEnable 暂 `E_NOTIMPL`）。订阅推送由全局 `scheduler`
-//! 周期调 `publisher::push_data_change` → `OnDataChange`（`GroupObj::new` 注册 job 到调度器）。
+//! [`GroupObj`] 实现 `IOPCItemMgt` + `IOPCItemMgt::CreateEnumerator` + `IOPCSyncIO` +
+//! `IOPCSyncIO2` + `IOPCGroupStateMgt` + `IOPCGroupStateMgt2` + `IOPCAsyncIO2` +
+//! `IConnectionPointContainer`（`FindConnectionPoint` / `EnumConnectionPoints`）。
+//! 订阅推送由全局 `scheduler` 周期调 `publisher::push_data_change` → `OnDataChange`
+//!（`GroupObj::new` 注册 job 到调度器）。
 //! `IOPCItemMgt`：`AddItems` / `ValidateItems` / `RemoveItems` / `SetActiveState` /
-//! `SetClientHandles`——item 注册表（[`GroupInner`]）+ DataSource 元数据 + COM 内存。
+//! `SetClientHandles` / `SetDatatypes` / `CreateEnumerator`，负责 item 注册表
+//!（[`GroupInner`]）、DataSource 元数据与 COM 内存管理。
 //! `IOPCSyncIO`：`Read`（DataSource::read → OPCITEMSTATE[]{hClient,ft,quality,vDataValue}）
-//! / `Write`（VARIANT → DataSource::write）；未知 handle 返回 `E_INVALIDARG`。
-//! `IOPCGroupStateMgt`：`GetState`（读 group state + name wide）/ `SetState`（null=不改）
-//! / `SetName`；`CloneGroup` 暂 `E_NOTIMPL`。
+//! 与 `Write`（VARIANT → DataSource::write）；未知 handle 返回 `E_INVALIDARG`。
+//! `IOPCGroupStateMgt`：`GetState`（读 group state + name wide）/ `SetState`（null=不改；
+//! 改 `update_rate` 会同步重新注册调度桶）/ `SetName` / `CloneGroup`。
+//! `IOPCGroupStateMgt2`：`SetKeepAlive` / `GetKeepAlive`（keep-alive 间隔，0 = 禁用）；
+//! 调度器在无变化帧时按该间隔补发 `dwcount=0` 的 `OnDataChange`（client 链路存活判定）。
+//! `IOPCSyncIO2`：`ReadMaxAge`（3 并行数组 + errors）与 `WriteVQT`（值 + 可选
+//! quality/timestamp，经 `DataSource::write_vqt`）。
+//! `IOPCAsyncIO2`：`Read` / `Write` / `Refresh2` / `Cancel2` / `SetEnable` / `GetEnable`。
 //!
-//! `SetDatatypes` / `CreateEnumerator` 暂 `E_NOTIMPL`（后续阶段）。
+//! 组级 `active=false` 或 `SetEnable(FALSE)` 时调度器不推送、`Refresh2` 返回 `E_FAIL`
+//!（OPC DA 规范：非活动组 / 回调关闭时不产生 data-change 回调）。
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -20,7 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use windows::Win32::Foundation::{
-    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, FILETIME, S_OK,
+    E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, FILETIME, S_OK,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize,
@@ -33,13 +41,18 @@ use windows::core::{
 };
 
 use opc_da_client::bindings::da::{
-    IOPCAsyncIO2, IOPCAsyncIO2_Impl, IOPCDataCallback, IOPCGroupStateMgt, IOPCGroupStateMgt_Impl,
-    IOPCItemMgt, IOPCItemMgt_Impl, IOPCSyncIO, IOPCSyncIO_Impl, tagOPCDATASOURCE, tagOPCITEMDEF,
-    tagOPCITEMRESULT, tagOPCITEMSTATE,
+    IEnumOPCItemAttributes, IOPCAsyncIO2, IOPCAsyncIO2_Impl, IOPCDataCallback, IOPCGroupStateMgt,
+    IOPCGroupStateMgt_Impl, IOPCGroupStateMgt2, IOPCGroupStateMgt2_Impl, IOPCItemMgt,
+    IOPCItemMgt_Impl, IOPCPublicGroupStateMgt, IOPCPublicGroupStateMgt_Impl, IOPCSyncIO,
+    IOPCSyncIO_Impl, IOPCSyncIO2, IOPCSyncIO2_Impl, OPC_QUALITY_BAD, tagOPCDATASOURCE,
+    tagOPCITEMDEF, tagOPCITEMRESULT, tagOPCITEMSTATE, tagOPCITEMVQT,
 };
 
 use crate::data_source::DataSource;
 use crate::objects::ConnectionPoint;
+use crate::objects::enumerators::{
+    ConnectionPointEnum, ItemAttributesEnum, ItemAttributesSnapshot,
+};
 
 /// OPC item 访问权限掩码（OPC DA 规范 §2.3）。
 const OPC_READABLE: u32 = 0x1;
@@ -53,6 +66,20 @@ const OPC_E_INVALIDITEMID: HRESULT = HRESULT(0xC004_0007u32 as i32);
 type AsyncTxn = (u32, Vec<(u32, Arc<str>)>);
 /// AsyncIO2 事务表：`client dwTransactionID → AsyncTxn`。
 type AsyncTxnTable = Arc<Mutex<HashMap<u32, AsyncTxn>>>;
+
+/// AsyncIO2 写事务的待回调结果。
+///
+/// 写本身在 `IOPCAsyncIO2::Write` 内同步完成（数据源是内存实现，写很快），事务只负责
+/// "回调是否发得出去"（`Cancel2` 可抢走它来抑制回调）。因此不需要跨线程持有 `VARIANT`
+/// ——避免 `VARIANT` 浅拷贝/双重释放的风险。
+struct PendingWrite {
+    cancel_id: u32,
+    hclients: Vec<u32>,
+    errors: Vec<HRESULT>,
+}
+
+/// 写事务表：`client dwTransactionID → PendingWrite`。
+type PendingWriteTable = Arc<Mutex<HashMap<u32, PendingWrite>>>;
 
 /// 异步操作进行中（`AsyncIO2::Read` 的 `ppErrors` 填此值）。windows-rs 未导出，按标准值定义。
 #[allow(clippy::cast_possible_wrap)] // HRESULT 失败码用负 i32 表示（COM 约定）
@@ -105,6 +132,12 @@ pub struct GroupInner {
     locale: u32,
     pub h_client_group: u32,
     h_server_group: u32,
+    /// keep-alive 间隔（ms，`IOPCGroupStateMgt2::SetKeepAlive` 设；0 = 禁用）。调度器在
+    /// 无变化帧时按该间隔补发 `dwcount=0` 的 `OnDataChange`。
+    keep_alive: u32,
+    /// 回调总开关（`IOPCAsyncIO2::SetEnable`）。`false` 时暂停周期推送、`Refresh2` 失败、
+    /// 异步读/写不再回调（事务仍被消费，只是不发通知）。
+    enabled: bool,
 }
 
 impl GroupInner {
@@ -130,6 +163,21 @@ impl GroupInner {
             .collect();
         (self.h_client_group, frames)
     }
+
+    /// 组是否 active。`false` = 调度器不推送、`Refresh2` 返回 `E_FAIL`（OPC DA 规范）。
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// keep-alive 间隔（ms，0 = 禁用）。
+    pub fn keep_alive_ms(&self) -> u32 {
+        self.keep_alive
+    }
+
+    /// 回调总开关是否打开（`IOPCAsyncIO2::SetEnable`）。`false` → 不推送、不回调。
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
 }
 
 /// scheduler GroupKey 分配器（进程内全局自增）。`h_server_group` 是 client 分配的句柄，
@@ -138,6 +186,19 @@ impl GroupInner {
 /// 推送停止、手动刷新正常）。GroupKey 只需进程内唯一标识 job，故用自增计数。
 static NEXT_SCHED_KEY: AtomicU32 = AtomicU32::new(1);
 
+/// `CloneGroup` 产出的新 group 的 `hServerGroup` 分配器（从 `0x8000_0000` 起，避开
+/// `ServerObj` 从 1 起的 handle 序列）。
+static NEXT_CLONE_HANDLE: AtomicU32 = AtomicU32::new(0x8000_0000);
+
+/// `CloneGroup` 的 item 快照：`(item_id, h_client, active, canonical 类型, 上次推送状态)`。
+type ClonedItem = (
+    Arc<str>,
+    u32,
+    bool,
+    VARENUM,
+    Option<crate::data_source::PushState>,
+);
+
 /// OPC DA Group COM 对象。
 ///
 /// 持有 item 注册表（`inner`）+ 数据源引用（`data_source`，`AddItems` 查 meta / 后续
@@ -145,7 +206,10 @@ static NEXT_SCHED_KEY: AtomicU32 = AtomicU32::new(1);
 #[implement(
     IOPCItemMgt,
     IOPCGroupStateMgt,
+    IOPCGroupStateMgt2,
+    IOPCPublicGroupStateMgt,
     IOPCSyncIO,
+    IOPCSyncIO2,
     IOPCAsyncIO2,
     IConnectionPointContainer
 )]
@@ -164,6 +228,8 @@ pub struct GroupObj {
     /// `AsyncIO2::Read` 存、后台 worker 完成时删、`Cancel2` 取消时删（幂等）。`Arc`
     /// 共享给 worker 线程（完成后清理自身事务）。
     txns: AsyncTxnTable,
+    /// `IOPCAsyncIO2::Write` 的待回调表（写已同步完成，只剩 `OnWriteComplete` 未发）。
+    pending_writes: PendingWriteTable,
     /// `IOPCAsyncIO2` 事务 CancelID 分配器（从 1 起，0 = 无效）。
     next_cancel_id: AtomicU32,
     /// scheduler GroupKey（[`NEXT_SCHED_KEY`] 分配，进程内唯一）。不能复用 client 的
@@ -200,6 +266,8 @@ impl GroupObj {
             locale,
             h_client_group,
             h_server_group,
+            keep_alive: 0,
+            enabled: true,
         }));
         // data_cp 未 attach container（见 ConnectionPoint::GetConnectionPointContainer 注释）。
         // sinks_arc 共享给 scheduler（推送免 QI 取 sink 快照，见 publisher::typed_sinks）。
@@ -225,9 +293,25 @@ impl GroupObj {
             data_cp,
             data_sinks,
             txns: Arc::new(Mutex::new(HashMap::new())),
+            pending_writes: Arc::new(Mutex::new(HashMap::new())),
             next_cancel_id: AtomicU32::new(1),
             sched_key,
         }
+    }
+
+    /// 把新的 `update_rate` 同步给调度器（`SetState` 改周期时调）。
+    ///
+    /// 只改 `GroupInner::update_rate` 不会影响已注册的调度桶——推送仍按旧周期跑
+    /// （旧实现的缺陷）。调度器未 init（单测环境）时 no-op。
+    fn apply_update_rate(&self, rate_ms: u32) {
+        if let Some(sched) = crate::objects::scheduler::global() {
+            sched.set_rate(self.sched_key, rate_ms);
+        }
+    }
+
+    /// 本 group 的进程内唯一键（public group 注册表主键；`ServerObj::AddGroup` 登记用）。
+    pub(crate) fn sched_key(&self) -> u32 {
+        self.sched_key
     }
 }
 
@@ -250,11 +334,6 @@ impl Drop for GroupObj {
             }
         }
     }
-}
-
-/// 通用"未实装"错误：尚未实装的方法返回 `E_NOTIMPL`。
-fn nyi<T>() -> Result<T> {
-    Err(E_NOTIMPL.into())
 }
 
 /// 读 frames 的全部 item → 4 并行数组（`Refresh2` 全推用，绕过 deadband）。
@@ -291,6 +370,7 @@ fn async_read_worker(
     data_source: Arc<dyn DataSource>,
     data_sinks: Arc<Mutex<HashMap<u32, u32>>>,
     txns: AsyncTxnTable,
+    inner: Arc<Mutex<GroupInner>>,
     h_group: u32,
     dwtransactionid: u32,
     cancel_id: u32,
@@ -304,8 +384,10 @@ fn async_read_worker(
             .filter(|(cid, _)| *cid == cancel_id);
         if let Some((_, frames)) = owned {
             let (hclients, values, qualities, timestamps) = read_frames(&frames, &*data_source);
+            // `SetEnable(FALSE)` 期间不发异步回调（事务仍被消费，避免堆积）。
+            let enabled = locked(&inner).is_enabled();
             let sinks = crate::objects::publisher::typed_sinks(&data_sinks);
-            if !sinks.is_empty() {
+            if enabled && !sinks.is_empty() {
                 crate::objects::publisher::push_read_complete(
                     &sinks,
                     h_group,
@@ -314,6 +396,41 @@ fn async_read_worker(
                     &values,
                     &qualities,
                     &timestamps,
+                );
+            }
+        }
+        // SAFETY: 匹配 CoInitializeEx。
+        unsafe { CoUninitialize() };
+    });
+}
+
+/// `AsyncIO2::Write` 的回调投递线程：抢写事务所有权 → `OnWriteComplete`。
+///
+/// 写本身已在 `Write` 调用内同步完成，本线程只负责投递回调；`Cancel2` 先抢到事务则不发。
+fn async_write_complete_worker(
+    data_sinks: Arc<Mutex<HashMap<u32, u32>>>,
+    pending_writes: PendingWriteTable,
+    inner: Arc<Mutex<GroupInner>>,
+    h_group: u32,
+    dwtransactionid: u32,
+    cancel_id: u32,
+) {
+    thread::spawn(move || {
+        // SAFETY: 线程入 MTA（GIT / sink proxy 调用需 COM 线程上下文）；失败忽略。
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let owned = locked(&pending_writes)
+            .remove(&dwtransactionid)
+            .filter(|p| p.cancel_id == cancel_id);
+        if let Some(p) = owned {
+            let enabled = locked(&inner).is_enabled();
+            let sinks = crate::objects::publisher::typed_sinks(&data_sinks);
+            if enabled && !sinks.is_empty() {
+                crate::objects::publisher::push_write_complete(
+                    &sinks,
+                    h_group,
+                    dwtransactionid,
+                    &p.hclients,
+                    &p.errors,
                 );
             }
         }
@@ -539,20 +656,82 @@ impl IOPCItemMgt_Impl for GroupObj_Impl {
         Ok(())
     }
 
-    // TODO(后续阶段): SetDatatypes（强制 item 请求类型，覆盖 canonical）。
+    /// `SetDatatypes`：按 item 把请求的数据类型改为指定值。
+    ///
+    /// 本 server 的数据源不做类型转换（`DataSource::read` 返回 canonical 类型），因此只在
+    /// 「请求 0（VT_EMPTY，保持 canonical）」或「请求与 canonical 相同」时接受，否则逐项
+    /// 返回 `E_INVALIDARG`（规范允许 server 拒绝无法转换的请求）。
     fn SetDatatypes(
         &self,
-        _dwcount: u32,
-        _phserver: *const u32,
-        _prequesteddatatypes: *const u16,
-        _pperrors: *mut *mut HRESULT,
+        dwcount: u32,
+        phserver: *const u32,
+        prequesteddatatypes: *const u16,
+        pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
-        nyi()
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && prequesteddatatypes.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        tracing::debug!(method = "SetDatatypes", count = n);
+        let inner = locked(&self.inner);
+        for i in 0..n {
+            // SAFETY: phserver / prequesteddatatypes 各含 dwcount 项（n>0 时已判非 null）；i < n。
+            let (h, requested) = unsafe { (*phserver.add(i), *prequesteddatatypes.add(i)) };
+            let hr = match inner.items.get(&h) {
+                Some(entry) if requested == 0 || requested == entry.data_type.0 => S_OK,
+                // 未知 handle 或需要转换的类型：拒绝（数据源不做强制转换）。
+                Some(_) | None => E_INVALIDARG,
+            };
+            // SAFETY: pperrors 含 n 个槽；i < n。
+            unsafe {
+                *(*pperrors).add(i) = hr;
+            }
+        }
+        drop(inner);
+        Ok(())
     }
 
-    // TODO(后续阶段): CreateEnumerator（返 group items 枚举器）。
-    fn CreateEnumerator(&self, _riid: *const GUID) -> Result<IUnknown> {
-        nyi()
+    /// `CreateEnumerator`：返回本 group 内 item 的属性枚举器（`IEnumOPCItemAttributes`）。
+    ///
+    /// 只支持 `IID_IEnumOPCItemAttributes`（规范唯一合法 riid），其他返回 `E_NOINTERFACE`。
+    fn CreateEnumerator(&self, riid: *const GUID) -> Result<IUnknown> {
+        if riid.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        // SAFETY: riid 非空（上面校验）。
+        let iid = unsafe { *riid };
+        if iid != IEnumOPCItemAttributes::IID {
+            tracing::debug!(method = "CreateEnumerator", riid = ?iid, "unsupported riid");
+            return Err(Error::from(E_NOINTERFACE));
+        }
+        let snapshots: Vec<ItemAttributesSnapshot> = {
+            let inner = locked(&self.inner);
+            inner
+                .items
+                .iter()
+                .map(|(h, e)| {
+                    let writable = self
+                        .data_source
+                        .item_meta(&e.item_id)
+                        .is_some_and(|m| m.writable);
+                    ItemAttributesSnapshot {
+                        item_id: e.item_id.to_string(),
+                        h_client: e.h_client,
+                        h_server: *h,
+                        active: e.active,
+                        access_rights: if writable {
+                            OPC_READABLE | OPC_WRITEABLE
+                        } else {
+                            OPC_READABLE
+                        },
+                        data_type: e.data_type.0,
+                    }
+                })
+                .collect()
+        };
+        tracing::debug!(method = "CreateEnumerator", count = snapshots.len());
+        let iter: IEnumOPCItemAttributes = ItemAttributesEnum::new(snapshots).into();
+        iter.cast()
     }
 }
 
@@ -800,8 +979,9 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
         phclientgroup: *const u32,
     ) -> Result<()> {
         // 各 in 指针 null = 不改该字段（OPC DA 语义）。as_ref() null → None。
-        let revised = {
+        let (revised, rate_changed) = {
             let mut inner = locked(&self.inner);
+            let old_rate = inner.update_rate;
             // SAFETY: 6 个 in 指针由调用方提供（COM 契约：指向有效 T 或 null）。
             // as_ref null → None（不改字段）；非 null 读值赋字段。
             unsafe {
@@ -823,9 +1003,13 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
                 if let Some(&hc) = phclientgroup.as_ref() {
                     inner.h_client_group = hc;
                 }
-                inner.update_rate
+                (inner.update_rate, inner.update_rate != old_rate)
             }
         };
+        if rate_changed {
+            // 只改字段不会移动调度桶——必须显式改注册，否则推送仍按旧周期（旧实现缺陷）。
+            self.apply_update_rate(revised);
+        }
         if !previsedupdaterate.is_null() {
             // SAFETY: previsedupdaterate 非空时为调用方 out 值。
             unsafe { *previsedupdaterate = revised };
@@ -839,9 +1023,139 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
         Ok(())
     }
 
-    // TODO(后续阶段): CloneGroup（深拷贝 group state + items 到新 group）。
-    fn CloneGroup(&self, _szname: &PCWSTR, _riid: *const GUID) -> Result<IUnknown> {
-        nyi()
+    /// `CloneGroup`：按本 group 的 state + items 复制出一个独立 group。
+    ///
+    /// 新 group 有自己的调度任务与推送 sink 表，item 的 `last_pushed` 一并复制（首次推送
+    /// 行为与原 group 一致）。
+    ///
+    /// **已知偏差**：新 group 不登记到 `ServerObj` 的 group 表（`GroupObj` 无 server 反向
+    /// 引用），因此不出现在 `GetStatus::dwGroupCount` / `GetGroupByName` /
+    /// `CreateGroupEnumerator` 中，也不能用 `IOPCServer::RemoveGroup` 删除——client 释放
+    /// 接口后由 `Drop` 回收（退订调度 + 撤销 GIT cookie）。
+    fn CloneGroup(&self, szname: &PCWSTR, riid: *const GUID) -> Result<IUnknown> {
+        if riid.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        let name = pwstr_to_string(PWSTR(szname.as_ptr().cast_mut()));
+        // 快照源 group state + items（两次短锁，之间无外部调用）。
+        let (active, rate, time_bias, deadband, locale, h_client) = {
+            let inner = locked(&self.inner);
+            (
+                inner.active,
+                inner.update_rate,
+                inner.time_bias,
+                inner.percent_deadband,
+                inner.locale,
+                inner.h_client_group,
+            )
+        };
+        let items: Vec<ClonedItem> = {
+            let inner = locked(&self.inner);
+            inner
+                .items
+                .values()
+                .map(|e| {
+                    (
+                        Arc::clone(&e.item_id),
+                        e.h_client,
+                        e.active,
+                        e.data_type,
+                        e.last_pushed,
+                    )
+                })
+                .collect()
+        };
+        let h_server = NEXT_CLONE_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let cloned = GroupObj::new(
+            Arc::clone(&self.data_source),
+            name.clone(),
+            active,
+            rate,
+            time_bias,
+            deadband,
+            locale,
+            h_client,
+            h_server,
+        );
+        {
+            let mut inner = locked(&cloned.inner);
+            for (item_id, h_client_item, active_item, data_type, last_pushed) in items {
+                let h = inner.alloc_handle();
+                inner.items.insert(
+                    h,
+                    ItemEntry {
+                        item_id,
+                        h_client: h_client_item,
+                        active: active_item,
+                        data_type,
+                        last_pushed,
+                    },
+                );
+            }
+        }
+        tracing::debug!(
+            method = "CloneGroup",
+            name = %name,
+            h_server_group = h_server,
+            item_count = locked(&cloned.inner).items.len()
+        );
+        let unknown: IUnknown = cloned.into();
+        let mut raw: *mut core::ffi::c_void = core::ptr::null_mut();
+        // SAFETY: riid 非空（上面校验）；query 成功填 raw + AddRef。
+        let hr = unsafe { unknown.query(riid, &raw mut raw) };
+        if hr != S_OK || raw.is_null() {
+            return Err(Error::from(E_NOINTERFACE));
+        }
+        // SAFETY: query 成功返回 AddRef 过的接口指针。
+        Ok(unsafe { IUnknown::from_raw(raw) })
+    }
+}
+
+impl IOPCGroupStateMgt2_Impl for GroupObj_Impl {
+    /// 设 keep-alive 间隔（ms，0 = 禁用），返回 server 采纳值。
+    ///
+    /// 本 server 直接采纳请求值（不做最小值修正）。间隔生效后，若某周期内没有变化帧，
+    /// 调度器会补发一次 `dwcount=0` 的 `OnDataChange`，让 client 能据此判定链路存活
+    /// （见 `scheduler::push_one`）。
+    fn SetKeepAlive(&self, dwkeepalivetime: u32) -> Result<u32> {
+        locked(&self.inner).keep_alive = dwkeepalivetime;
+        tracing::debug!(
+            method = "GroupStateMgt2::SetKeepAlive",
+            keep_alive_ms = dwkeepalivetime
+        );
+        Ok(dwkeepalivetime)
+    }
+
+    fn GetKeepAlive(&self) -> Result<u32> {
+        Ok(locked(&self.inner).keep_alive_ms())
+    }
+}
+
+impl IOPCPublicGroupStateMgt_Impl for GroupObj_Impl {
+    /// `GetState`：本 group 是否已转为 public。
+    fn GetState(&self) -> Result<BOOL> {
+        Ok(BOOL::from(crate::objects::public_groups::is_public(
+            self.sched_key,
+        )))
+    }
+
+    /// `MoveToPublic`：把本 group 标记为 public，供其他 client 经
+    /// `IOPCServerPublicGroups::GetPublicGroupByName` 按名字获取。
+    ///
+    /// 返回 `E_FAIL` 的情况：group 未经 `IOPCServer::AddGroup` 创建（例如
+    /// `CloneGroup` 的产物——它不登记到 public 注册表）。
+    fn MoveToPublic(&self) -> Result<()> {
+        if crate::objects::public_groups::make_public(self.sched_key) {
+            tracing::debug!(method = "MoveToPublic", sched_key = self.sched_key);
+            Ok(())
+        } else {
+            tracing::warn!(
+                method = "MoveToPublic",
+                sched_key = self.sched_key,
+                "group not registered (CloneGroup product?)"
+            );
+            Err(Error::from(E_FAIL))
+        }
     }
 }
 
@@ -943,6 +1257,197 @@ impl IOPCSyncIO_Impl for GroupObj_Impl {
     }
 }
 
+/// `IOPCSyncIO2::ReadMaxAge` 前置：校验指针 + 分配 3 个并行数组（`VARIANT` / `u16` /
+/// `FILETIME`）与 `HRESULT[]`（`CoTaskMemAlloc`，所有权交 client）。返回元素数 `n`。
+fn prealloc_read_max_age(
+    dwcount: u32,
+    phserver: *const u32,
+    ppvalues: *mut *mut VARIANT,
+    ppqualities: *mut *mut u16,
+    pptimestamps: *mut *mut FILETIME,
+    pperrors: *mut *mut HRESULT,
+) -> Result<usize> {
+    // 空出参数：写 null（防 client 不查 HRESULT 直接读 out 拿到栈垃圾）。
+    let null_out = || {
+        // SAFETY: 调用方提供的 out 指针，可能为 null；逐个判空后写入 null。
+        unsafe {
+            if !ppvalues.is_null() {
+                *ppvalues = core::ptr::null_mut();
+            }
+            if !ppqualities.is_null() {
+                *ppqualities = core::ptr::null_mut();
+            }
+            if !pptimestamps.is_null() {
+                *pptimestamps = core::ptr::null_mut();
+            }
+            if !pperrors.is_null() {
+                *pperrors = core::ptr::null_mut();
+            }
+        }
+    };
+    if dwcount == 0 {
+        null_out();
+        return Ok(0);
+    }
+    if phserver.is_null()
+        || ppvalues.is_null()
+        || ppqualities.is_null()
+        || pptimestamps.is_null()
+        || pperrors.is_null()
+    {
+        null_out();
+        return Err(Error::from(E_POINTER));
+    }
+    let n = dwcount as usize;
+    // SAFETY: CoTaskMemAlloc 分配 size_of*n 字节；checked_mul 防 32 位 wrapping 溢出
+    //（client 可控 dwcount → size_of*n 可能在 u32 域 wrap 成小值 → 越界写堆破坏）。
+    unsafe {
+        let values = CoTaskMemAlloc(
+            size_of::<VARIANT>()
+                .checked_mul(n)
+                .ok_or_else(|| Error::from(E_OUTOFMEMORY))?,
+        )
+        .cast::<VARIANT>();
+        let qualities = CoTaskMemAlloc(
+            size_of::<u16>()
+                .checked_mul(n)
+                .ok_or_else(|| Error::from(E_OUTOFMEMORY))?,
+        )
+        .cast::<u16>();
+        let timestamps = CoTaskMemAlloc(
+            size_of::<FILETIME>()
+                .checked_mul(n)
+                .ok_or_else(|| Error::from(E_OUTOFMEMORY))?,
+        )
+        .cast::<FILETIME>();
+        let errors = CoTaskMemAlloc(
+            size_of::<HRESULT>()
+                .checked_mul(n)
+                .ok_or_else(|| Error::from(E_OUTOFMEMORY))?,
+        )
+        .cast::<HRESULT>();
+        if values.is_null() || qualities.is_null() || timestamps.is_null() || errors.is_null() {
+            // 释放已分配的部分（CoTaskMemFree 容忍 null）。
+            CoTaskMemFree(Some(values.cast()));
+            CoTaskMemFree(Some(qualities.cast()));
+            CoTaskMemFree(Some(timestamps.cast()));
+            CoTaskMemFree(Some(errors.cast()));
+            return Err(Error::from(E_OUTOFMEMORY));
+        }
+        *ppvalues = values;
+        *ppqualities = qualities;
+        *pptimestamps = timestamps;
+        *pperrors = errors;
+    }
+    Ok(n)
+}
+
+impl IOPCSyncIO2_Impl for GroupObj_Impl {
+    /// 带最大年龄约束的同步读：返回 3 个并行数组（值 / 质量 / 时间戳）+ 逐项 `HRESULT`。
+    ///
+    /// `pdwMaxAge` 的语义是"缓存值超过该年龄才回设备读"。本 server 的数据源无缓存
+    /// （每次 `read` 都是即时生成，age≈0 ≤ 任意 maxAge），故总是返回新读值——满足
+    /// "返回值不旧于 maxAge" 的契约。
+    fn ReadMaxAge(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        _pdwmaxage: *const u32,
+        ppvvalues: *mut *mut VARIANT,
+        ppwqualities: *mut *mut u16,
+        ppfttimestamps: *mut *mut FILETIME,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_read_max_age(
+            dwcount,
+            phserver,
+            ppvvalues,
+            ppwqualities,
+            ppfttimestamps,
+            pperrors,
+        )?;
+        tracing::debug!(method = "SyncIO2::ReadMaxAge", count = n);
+        // 锁内查表（短持锁），DataSource::read 在锁外（同 SyncIO::Read）。
+        let lookups: Vec<Option<Arc<str>>> = {
+            let inner = locked(&self.inner);
+            (0..n)
+                .map(|i| {
+                    // SAFETY: phserver 含 dwcount 个 u32（调用方保证）；i < n。
+                    let h = unsafe { *phserver.add(i) };
+                    inner.items.get(&h).map(|e| Arc::clone(&e.item_id))
+                })
+                .collect()
+        };
+        for (i, maybe_id) in lookups.into_iter().enumerate() {
+            // SAFETY: 4 个 out 数组各含 n 个槽（prealloc 分配的未初始化裸内存）；i < n。
+            // VARIANT 含 Drop——必须 ptr::write，`*p = v` 会先 drop 未初始化旧值（VariantClear
+            // 读垃圾 vt → 间歇 SEH，同 SyncIO::Read 的既有修复）。
+            unsafe {
+                match maybe_id {
+                    Some(item_id) => {
+                        let (v, q, ts) = self.data_source.read(&item_id);
+                        std::ptr::write((*ppvvalues).add(i), v);
+                        *(*ppwqualities).add(i) = q;
+                        *(*ppfttimestamps).add(i) = ts;
+                        *(*pperrors).add(i) = S_OK;
+                    }
+                    None => {
+                        // 未知 handle：空值 + BAD 质量 + 零时间戳 + E_INVALIDARG。
+                        std::ptr::write((*ppvvalues).add(i), VARIANT::default());
+                        *(*ppwqualities).add(i) = OPC_QUALITY_BAD;
+                        *(*ppfttimestamps).add(i) = FILETIME::default();
+                        *(*pperrors).add(i) = E_INVALIDARG;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 写值 + 可选 quality/timestamp（转发给 [`DataSource::write_vqt`]，默认退化为 `write`）。
+    fn WriteVQT(
+        &self,
+        dwcount: u32,
+        phserver: *const u32,
+        pitemvqt: *const tagOPCITEMVQT,
+        pperrors: *mut *mut HRESULT,
+    ) -> Result<()> {
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && pitemvqt.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        tracing::debug!(method = "SyncIO2::WriteVQT", count = n);
+        let lookups: Vec<Option<Arc<str>>> = {
+            let inner = locked(&self.inner);
+            (0..n)
+                .map(|i| {
+                    // SAFETY: phserver 含 dwcount 个 u32；i < n。
+                    let h = unsafe { *phserver.add(i) };
+                    inner.items.get(&h).map(|e| Arc::clone(&e.item_id))
+                })
+                .collect()
+        };
+        for (i, maybe_id) in lookups.into_iter().enumerate() {
+            let hr = match maybe_id {
+                Some(item_id) => {
+                    // SAFETY: pitemvqt 含 dwcount 个 tagOPCITEMVQT（上一段已判非 null）；i < n。
+                    let vqt = unsafe { &*pitemvqt.add(i) };
+                    let quality = vqt.bQualitySpecified.as_bool().then_some(vqt.wQuality);
+                    let timestamp = vqt.bTimeStampSpecified.as_bool().then_some(vqt.ftTimeStamp);
+                    self.data_source
+                        .write_vqt(&item_id, &vqt.vDataValue, quality, timestamp)
+                }
+                None => E_INVALIDARG,
+            };
+            // SAFETY: pperrors 含 n 个槽；i < n。
+            unsafe {
+                *(*pperrors).add(i) = hr;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl IOPCAsyncIO2_Impl for GroupObj_Impl {
     /// `AsyncIO2::Read`：异步读（后台线程读全部 → GIT 取 sink → `OnReadComplete` 回调）。
     ///
@@ -1031,6 +1536,7 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
             Arc::clone(&self.data_source),
             Arc::clone(&self.data_sinks),
             Arc::clone(&self.txns),
+            Arc::clone(&self.inner),
             h_group,
             dwtransactionid,
             cancel_id,
@@ -1038,17 +1544,93 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
         Ok(())
     }
 
-    // TODO(后续阶段): AsyncIO2::Write（异步写 + OnWriteComplete 回调，需事务表）。
+    /// `AsyncIO2::Write`：异步写。值在调用内同步写入数据源（内存实现，写很快），随后由
+    /// 独立线程投递 `OnWriteComplete`；`ppErrors` 各项先回 `E_PENDING`，完成结果走回调。
+    ///
+    /// `Cancel2` 可抢走待回调事务从而抑制 `OnWriteComplete`（数据已写入，不回滚——与
+    /// 规范一致：取消只影响通知，不撤销已提交的写）。
     fn Write(
         &self,
-        _dwcount: u32,
-        _phserver: *const u32,
-        _pitemvalues: *const VARIANT,
-        _dwtransactionid: u32,
-        _pdwcancelid: *mut u32,
-        _pperrors: *mut *mut HRESULT,
+        dwcount: u32,
+        phserver: *const u32,
+        pitemvalues: *const VARIANT,
+        dwtransactionid: u32,
+        pdwcancelid: *mut u32,
+        pperrors: *mut *mut HRESULT,
     ) -> Result<()> {
-        nyi()
+        let n = prealloc_errors(dwcount, phserver, pperrors)?;
+        if n > 0 && pitemvalues.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        tracing::debug!(
+            method = "AsyncIO2::Write",
+            count = n,
+            trans_id = dwtransactionid
+        );
+        if n == 0 {
+            if !pdwcancelid.is_null() {
+                // SAFETY: 调用方 out 指针（已判非 null）。
+                unsafe { *pdwcancelid = 0 };
+            }
+            return Ok(());
+        }
+        if pdwcancelid.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        // 锁内查表（同 SyncIO::Write），写在锁外。
+        let lookups: Vec<(u32, Option<Arc<str>>)> = {
+            let inner = locked(&self.inner);
+            (0..n)
+                .map(|i| {
+                    // SAFETY: phserver 含 dwcount 个 u32（调用方保证）；i < n。
+                    let h = unsafe { *phserver.add(i) };
+                    let entry = inner.items.get(&h);
+                    (
+                        entry.map_or(0, |e| e.h_client),
+                        entry.map(|e| Arc::clone(&e.item_id)),
+                    )
+                })
+                .collect()
+        };
+        let mut hclients = Vec::with_capacity(n);
+        let mut errors = Vec::with_capacity(n);
+        for (i, (h_client, maybe_id)) in lookups.into_iter().enumerate() {
+            let hr = match maybe_id {
+                Some(item_id) => {
+                    // SAFETY: pitemvalues 含 dwcount 个 VARIANT（上面已判非 null）；i < n。
+                    let v = unsafe { &*pitemvalues.add(i) };
+                    self.data_source.write(&item_id, v)
+                }
+                None => E_INVALIDARG,
+            };
+            hclients.push(h_client);
+            errors.push(hr);
+            // SAFETY: pperrors 含 n 个槽；i < n。异步语义：完成结果随后经回调送达。
+            unsafe {
+                *(*pperrors).add(i) = E_PENDING;
+            }
+        }
+        let cancel_id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: pdwcancelid 已于上面判非空。
+        unsafe { *pdwcancelid = cancel_id };
+        locked(&self.pending_writes).insert(
+            dwtransactionid,
+            PendingWrite {
+                cancel_id,
+                hclients,
+                errors,
+            },
+        );
+        let h_group = locked(&self.inner).h_client_group;
+        async_write_complete_worker(
+            Arc::clone(&self.data_sinks),
+            Arc::clone(&self.pending_writes),
+            Arc::clone(&self.inner),
+            h_group,
+            dwtransactionid,
+            cancel_id,
+        );
+        Ok(())
     }
 
     fn Refresh2(&self, _dwsource: tagOPCDATASOURCE, dwtransactionid: u32) -> Result<u32> {
@@ -1056,7 +1638,14 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
         // "唯一标识事务"契约——Refresh2 同步推送，返回时已完成；Cancel2 暂 nyi（无实际取消）。
         let cancel_id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
         // 全推（绕过 deadband）：snapshot active → 读全部 → push。client 主动刷新要当前全量。
-        let (h_group, frames) = locked(&self.inner).snapshot_active_for_publish();
+        let (h_group, frames) = {
+            let inner = locked(&self.inner);
+            // OPC DA 规范：非活动组 / 回调被 SetEnable(FALSE) 关闭时 Refresh2 返回 E_FAIL。
+            if !inner.is_active() || !inner.is_enabled() {
+                return Err(Error::from(E_FAIL));
+            }
+            inner.snapshot_active_for_publish()
+        };
         if frames.is_empty() {
             return Ok(cancel_id);
         }
@@ -1096,7 +1685,19 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
             }
             tid_opt
         };
-        let Some(tid) = cancelled_tid else {
+        // 写事务（数据已写、只待回调）同样按 cancel_id 抢所有权：抢到则不发 OnWriteComplete。
+        let cancelled_write: Option<u32> = {
+            let mut w = locked(&self.pending_writes);
+            let tid_opt = w
+                .iter()
+                .find(|(_, p)| p.cancel_id == dwcancelid)
+                .map(|(tid, _)| *tid);
+            if let Some(tid) = tid_opt {
+                w.remove(&tid);
+            }
+            tid_opt
+        };
+        let Some(tid) = cancelled_tid.or(cancelled_write) else {
             return Err(Error::from(E_INVALIDARG));
         };
         // 调 OnCancelComplete（GIT 取 sink；本线程可调）。
@@ -1110,21 +1711,22 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
         Ok(())
     }
 
-    // TODO(后续阶段): SetEnable（group 回调总开关）。
-    fn SetEnable(&self, _benable: BOOL) -> Result<()> {
-        nyi()
+    /// `SetEnable`：回调总开关。`FALSE` 期间暂停周期推送、异步读写回调；`Refresh2` 失败。
+    fn SetEnable(&self, benable: BOOL) -> Result<()> {
+        locked(&self.inner).enabled = benable.as_bool();
+        tracing::debug!(method = "AsyncIO2::SetEnable", enable = benable.as_bool());
+        Ok(())
     }
 
-    // TODO(后续阶段): GetEnable（读 group enable 状态）。
     fn GetEnable(&self) -> Result<BOOL> {
-        nyi()
+        Ok(BOOL::from(locked(&self.inner).is_enabled()))
     }
 }
 
 impl IConnectionPointContainer_Impl for GroupObj_Impl {
-    // TODO(后续阶段): EnumConnectionPoints（枚举 Group 的 cp：IOPCDataCallback）。
+    /// `EnumConnectionPoints`：本 group 只有一个连接点（`IOPCDataCallback`）。
     fn EnumConnectionPoints(&self) -> Result<IEnumConnectionPoints> {
-        nyi()
+        Ok(ConnectionPointEnum::new(vec![self.data_cp.clone()]).into())
     }
 
     fn FindConnectionPoint(&self, riid: *const GUID) -> Result<IConnectionPoint> {
@@ -1760,6 +2362,8 @@ mod tests {
             locale: 0,
             h_client_group: 42,
             h_server_group: 7,
+            keep_alive: 0,
+            enabled: true,
         };
         inner.items.insert(
             1,
@@ -2085,12 +2689,13 @@ mod tests {
             &["Random.Int4"][..],
             &["Random.Real8", "Square Waves.Real8"][..],
         ] {
-            let defs: Vec<tagOPCITEMDEF> = batch
+            // 先建宽串并保证其在 AddItems 期间存活——`szItemID` 借用其内存，不能对
+            // `wide(id)` 的临时量取址（临时量在该语句末 drop → szItemID 悬垂）。
+            let wides: Vec<Vec<u16>> = batch.iter().map(|id| wide(id)).collect();
+            let defs: Vec<tagOPCITEMDEF> = wides
                 .iter()
                 .enumerate()
-                .map(|(i, id)| {
-                    make_def(&wide(id), 100 + u32::try_from(i).unwrap_or(u32::MAX), true)
-                })
+                .map(|(i, w)| make_def(w, 100 + u32::try_from(i).unwrap_or(u32::MAX), true))
                 .collect();
             let mut results: *mut tagOPCITEMRESULT = core::ptr::null_mut();
             let mut errors: *mut HRESULT = core::ptr::null_mut();
@@ -2143,6 +2748,8 @@ mod tests {
             locale: 0,
             h_client_group: 0,
             h_server_group: 1,
+            keep_alive: 0,
+            enabled: true,
         }));
         let cp = ConnectionPoint::<IOPCDataCallback>::new();
         let data_sinks = cp.sinks_arc();
@@ -2163,5 +2770,532 @@ mod tests {
         assert_eq!(s.registered_count(), 0, "全注销后 0");
         s.unregister(999); // 幂等：不存在的 key no-op。
         assert_eq!(s.registered_count(), 0, "注销不存在 key 幂等");
+    }
+
+    // ── IOPCSyncIO2 / IOPCGroupStateMgt2 / 组 active ─────────────────────────
+
+    /// AddItems 一个 item 并返回 hServer，顺手释放两个 out 数组（测试辅助）。
+    fn add_item_raw(g: &IOPCItemMgt, item: &str, h_client: u32) -> u32 {
+        let id = wide(item);
+        let defs = [make_def(&id, h_client, true)];
+        let mut results: *mut tagOPCITEMRESULT = core::ptr::null_mut();
+        let mut errors: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: g 同进程 implement；defs/results/errors 指针有效。
+        unsafe {
+            g.AddItems(1, defs.as_ptr(), &raw mut results, &raw mut errors)
+                .expect("AddItems");
+            let h = (*results).hServer;
+            CoTaskMemFree(Some(results.cast()));
+            CoTaskMemFree(Some(errors.cast()));
+            h
+        }
+    }
+
+    /// `IOPCSyncIO2::ReadMaxAge`：3 个并行数组全部写入，已知 handle 为 S_OK。
+    #[test]
+    fn read_max_age_returns_value_quality_and_timestamp() {
+        let g = new_group();
+        let h = add_item_raw(&g, "Random.Int4", 3);
+        let sync2: IOPCSyncIO2 = g.cast().expect("QI IOPCSyncIO2");
+        let handles = [h];
+        let ages = [0u32];
+        let mut values: *mut VARIANT = core::ptr::null_mut();
+        let mut qualities: *mut u16 = core::ptr::null_mut();
+        let mut timestamps: *mut FILETIME = core::ptr::null_mut();
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: sync2 同进程；全部 out 指针有效。
+        unsafe {
+            sync2
+                .ReadMaxAge(
+                    1,
+                    handles.as_ptr(),
+                    ages.as_ptr(),
+                    &raw mut values,
+                    &raw mut qualities,
+                    &raw mut timestamps,
+                    &raw mut errs,
+                )
+                .expect("ReadMaxAge");
+            assert_eq!(*errs, S_OK, "已知 handle 应 S_OK");
+            assert_eq!(*qualities, OPC_QUALITY_GOOD, "quality 应 GOOD");
+            let v = &*values;
+            assert_eq!((*v.Anonymous.Anonymous).vt, VT_I4, "Random.Int4 应 VT_I4");
+            CoTaskMemFree(Some(values.cast()));
+            CoTaskMemFree(Some(qualities.cast()));
+            CoTaskMemFree(Some(timestamps.cast()));
+            CoTaskMemFree(Some(errs.cast()));
+        }
+    }
+
+    /// `ReadMaxAge` 未知 handle：E_INVALIDARG + BAD 质量（不 panic、不返回垃圾）。
+    #[test]
+    fn read_max_age_unknown_handle_is_invalid_arg() {
+        let g = new_group();
+        let sync2: IOPCSyncIO2 = g.cast().expect("QI IOPCSyncIO2");
+        let handles = [9999u32];
+        let ages = [0u32];
+        let mut values: *mut VARIANT = core::ptr::null_mut();
+        let mut qualities: *mut u16 = core::ptr::null_mut();
+        let mut timestamps: *mut FILETIME = core::ptr::null_mut();
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上。
+        unsafe {
+            sync2
+                .ReadMaxAge(
+                    1,
+                    handles.as_ptr(),
+                    ages.as_ptr(),
+                    &raw mut values,
+                    &raw mut qualities,
+                    &raw mut timestamps,
+                    &raw mut errs,
+                )
+                .expect("ReadMaxAge");
+            assert_eq!(*errs, E_INVALIDARG, "未知 handle 应 E_INVALIDARG");
+            assert_eq!(*qualities, OPC_QUALITY_BAD, "未知 handle 质量应 BAD");
+            CoTaskMemFree(Some(values.cast()));
+            CoTaskMemFree(Some(qualities.cast()));
+            CoTaskMemFree(Some(timestamps.cast()));
+            CoTaskMemFree(Some(errs.cast()));
+        }
+    }
+
+    /// `WriteVQT` → 同步回读：值生效（sim 用默认 `write_vqt`，不保留 QVT）。
+    #[test]
+    fn write_vqt_then_read_round_trip() {
+        let g = new_group();
+        let h = add_item_raw(&g, "Bucket Brigade.Int4", 1);
+        let sync2: IOPCSyncIO2 = g.cast().expect("QI IOPCSyncIO2");
+        let mut value = VARIANT::default();
+        // SAFETY: 构造 VT_I4 标量 VARIANT（无堆资源，无需 VariantClear）。
+        unsafe {
+            (*value.Anonymous.Anonymous).vt = VT_I4;
+            (*value.Anonymous.Anonymous).Anonymous.lVal = 77;
+        }
+        let vqt = [tagOPCITEMVQT {
+            vDataValue: value,
+            bQualitySpecified: BOOL::from(false),
+            wQuality: 0,
+            wReserved: 0,
+            bTimeStampSpecified: BOOL::from(false),
+            dwReserved: 0,
+            ftTimeStamp: FILETIME::default(),
+        }];
+        let handles = [h];
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: sync2 同进程；vqt/handles/errs 指针有效。
+        unsafe {
+            sync2
+                .WriteVQT(1, handles.as_ptr(), vqt.as_ptr(), &raw mut errs)
+                .expect("WriteVQT");
+            assert_eq!(*errs, S_OK, "WriteVQT 已注册 item 应 S_OK");
+            CoTaskMemFree(Some(errs.cast()));
+        }
+        // 回读校验值已写入。
+        let sync: IOPCSyncIO = g.cast().expect("QI IOPCSyncIO");
+        let mut states: *mut tagOPCITEMSTATE = core::ptr::null_mut();
+        let mut rerrs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: 同上；states[0] 由 Read 写入。
+        unsafe {
+            sync.Read(
+                OPC_DS_DEVICE,
+                1,
+                handles.as_ptr(),
+                &raw mut states,
+                &raw mut rerrs,
+            )
+            .expect("Read");
+            let s = &*states;
+            assert_eq!((*s.vDataValue.Anonymous.Anonymous).vt, VT_I4);
+            assert_eq!(
+                (*s.vDataValue.Anonymous.Anonymous).Anonymous.lVal,
+                77,
+                "WriteVQT 写入的值应可回读"
+            );
+            CoTaskMemFree(Some(states.cast()));
+            CoTaskMemFree(Some(rerrs.cast()));
+        }
+    }
+
+    /// `SetKeepAlive` / `GetKeepAlive` 往返（server 采纳请求值）。
+    #[test]
+    fn keep_alive_set_then_get() {
+        let g = new_group();
+        let gs2: IOPCGroupStateMgt2 = g.cast().expect("QI IOPCGroupStateMgt2");
+        // SAFETY: gs2 是同进程 implement 对象，指向存活的 GroupObj。
+        unsafe {
+            assert_eq!(gs2.GetKeepAlive().expect("GetKeepAlive"), 0, "默认禁用");
+            assert_eq!(
+                gs2.SetKeepAlive(5000).expect("SetKeepAlive"),
+                5000,
+                "server 采纳请求值"
+            );
+            assert_eq!(gs2.GetKeepAlive().expect("GetKeepAlive"), 5000);
+        }
+    }
+
+    /// 非活动组 `Refresh2` 返回 E_FAIL（OPC DA 规范：非活动组不产生回调）。
+    #[test]
+    fn refresh2_on_inactive_group_fails() {
+        let ds: Arc<dyn DataSource> = Arc::new(SimDataSource::new());
+        let obj = GroupObj::new(ds, String::new(), false, 1000, 0, 0.0, 0, 0, 0);
+        let aio2: IOPCAsyncIO2 = obj.into();
+        // SAFETY: aio2 是同进程 implement 对象，指向存活的 GroupObj。
+        let result = unsafe { aio2.Refresh2(OPC_DS_DEVICE, 1) };
+        assert!(result.is_err(), "非活动组 Refresh2 应失败");
+    }
+
+    /// `SetState` 改 update_rate 必须移动调度桶（旧实现只改字段 → 运行期改周期无效）。
+    #[test]
+    fn update_rate_change_moves_scheduler_bucket() {
+        crate::objects::scheduler::init(1);
+        let ds: Arc<dyn DataSource> = Arc::new(SimDataSource::new());
+        let obj = GroupObj::new(ds, String::new(), true, 1000, 0, 0.0, 0, 0, 0);
+        let sched = crate::objects::scheduler::global().expect("scheduler inited");
+        assert_eq!(
+            sched.registered_rate(obj.sched_key),
+            Some(std::time::Duration::from_secs(1)),
+            "初始注册周期应为 1000ms"
+        );
+        obj.apply_update_rate(250);
+        assert_eq!(
+            sched.registered_rate(obj.sched_key),
+            Some(std::time::Duration::from_millis(250)),
+            "改周期后应移到 250ms 桶"
+        );
+    }
+
+    // ── IOPCAsyncIO2::Write / SetEnable / IOPCItemMgt::SetDatatypes ───────────
+
+    /// `IOPCAsyncIO2::Write`：值同步落库、`ppErrors` 回 `E_PENDING`，随后 sink 收到
+    /// `OnWriteComplete`（逐项 `S_OK`）。
+    #[test]
+    #[allow(clippy::too_many_lines)] // 端到端脚本式测试：Advise → Write → 等回调 → 回读
+    fn async_write_completes_with_callback() {
+        use windows::Win32::System::Com::CoIncrementMTAUsage;
+        use windows::core::implement;
+
+        /// 捕获到的 `OnWriteComplete`：`(trans_id, h_group, 逐项 HRESULT)`。
+        type WriteCapture = Arc<Mutex<Option<(u32, u32, Vec<i32>)>>>;
+
+        /// 只关心 `OnWriteComplete` 的 sink。
+        #[implement(IOPCDataCallback)]
+        struct WriteSink {
+            got: WriteCapture,
+        }
+
+        #[allow(clippy::too_many_arguments)] // COM vtable 签名固定
+        impl IOPCDataCallback_Impl for WriteSink_Impl {
+            fn OnDataChange(
+                &self,
+                _: u32,
+                _: u32,
+                _: HRESULT,
+                _: HRESULT,
+                _: u32,
+                _: *const u32,
+                _: *const VARIANT,
+                _: *const u16,
+                _: *const FILETIME,
+                _: *const HRESULT,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn OnReadComplete(
+                &self,
+                _: u32,
+                _: u32,
+                _: HRESULT,
+                _: HRESULT,
+                _: u32,
+                _: *const u32,
+                _: *const VARIANT,
+                _: *const u16,
+                _: *const FILETIME,
+                _: *const HRESULT,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn OnWriteComplete(
+                &self,
+                dwtransid: u32,
+                hgroup: u32,
+                _hrmastererr: HRESULT,
+                dwcount: u32,
+                _pclienthandles: *const u32,
+                perrors: *const HRESULT,
+            ) -> Result<()> {
+                // SAFETY: perrors 含 dwcount 个 HRESULT（COM 回调契约）。
+                let errs: Vec<i32> = (0..dwcount as usize)
+                    .map(|i| unsafe { (*perrors.add(i)).0 })
+                    .collect();
+                *locked(&self.got) = Some((dwtransid, hgroup, errs));
+                Ok(())
+            }
+
+            fn OnCancelComplete(&self, _: u32, _: u32) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // SAFETY: CoIncrementMTAUsage 幂等；Advise 经 GIT 注册 sink 需 MTA。
+        unsafe { CoIncrementMTAUsage() }.expect("CoIncrementMTAUsage");
+        let g = new_group();
+        let h = add_item_raw(&g, "Bucket Brigade.Int4", 9);
+        let got: WriteCapture = Arc::new(Mutex::new(None));
+        let sink: IOPCDataCallback = WriteSink {
+            got: Arc::clone(&got),
+        }
+        .into();
+        let cpc: IConnectionPointContainer = g.cast().expect("QI CPC");
+        let iid_dc = IOPCDataCallback::IID;
+        // SAFETY: cpc 同进程；iid_dc 有效 GUID。
+        let cp =
+            unsafe { cpc.FindConnectionPoint(&raw const iid_dc) }.expect("FindConnectionPoint");
+        let sink_unk: IUnknown = sink.cast().expect("cast IUnknown");
+        // SAFETY: cp/sink_unk 均为有效 COM 接口。
+        let _cookie = unsafe { cp.Advise(&sink_unk) }.expect("Advise");
+
+        let async2: IOPCAsyncIO2 = g.cast().expect("QI IOPCAsyncIO2");
+        let values = [crate::data_source::variant_i4(55)];
+        let handles = [h];
+        let mut cancel_id = 0u32;
+        let mut perrors: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: async2 同进程；数组/out 指针有效。
+        unsafe {
+            async2
+                .Write(
+                    1,
+                    handles.as_ptr(),
+                    values.as_ptr(),
+                    4242,
+                    &raw mut cancel_id,
+                    &raw mut perrors,
+                )
+                .expect("Write");
+            assert_ne!(cancel_id, 0, "cancel id 应非 0");
+            assert_eq!(*perrors, E_PENDING, "异步写 ppErrors 应为 E_PENDING");
+            CoTaskMemFree(Some(perrors.cast()));
+        }
+        // 等 worker 投递回调（跨线程，最多 2s）。
+        let mut received = None;
+        for _ in 0..100 {
+            // 先取（锁在本语句末释放），再判断——避免 if let 把 guard 延长到整个分支。
+            let captured = locked(&got).take();
+            if let Some(v) = captured {
+                received = Some(v);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (trans, group_h, errs) = received.expect("应收到 OnWriteComplete");
+        assert_eq!(trans, 4242, "事务 id 透传");
+        assert_eq!(group_h, 0, "hClientGroup 透传");
+        assert_eq!(errs, vec![S_OK.0], "逐项 S_OK");
+
+        // 值已落库：同步回读 55。
+        let sync: IOPCSyncIO = g.cast().expect("QI IOPCSyncIO");
+        let mut states: *mut tagOPCITEMSTATE = core::ptr::null_mut();
+        let mut rerrs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: sync 同进程；states/rerrs 由 Read 写入。
+        unsafe {
+            sync.Read(
+                OPC_DS_DEVICE,
+                1,
+                handles.as_ptr(),
+                &raw mut states,
+                &raw mut rerrs,
+            )
+            .expect("Read");
+            let s = &*states;
+            assert_eq!(
+                (*s.vDataValue.Anonymous.Anonymous).Anonymous.lVal,
+                55,
+                "异步写的值应已落库"
+            );
+            CoTaskMemFree(Some(states.cast()));
+            CoTaskMemFree(Some(rerrs.cast()));
+        }
+    }
+
+    /// `SetEnable(FALSE)`：GetEnable 回读 false、`Refresh2` 失败；恢复后正常。
+    #[test]
+    fn set_enable_gates_callbacks() {
+        let g = new_group();
+        let async2: IOPCAsyncIO2 = g.cast().expect("QI IOPCAsyncIO2");
+        // SAFETY: async2 同进程；参数为标量。
+        unsafe {
+            assert!(
+                async2.GetEnable().expect("GetEnable").as_bool(),
+                "默认应启用回调"
+            );
+            async2.SetEnable(false).expect("SetEnable(false)");
+            assert!(
+                !async2.GetEnable().expect("GetEnable").as_bool(),
+                "关闭后 GetEnable 应为 false"
+            );
+            assert!(
+                async2.Refresh2(OPC_DS_DEVICE, 1).is_err(),
+                "回调关闭时 Refresh2 应失败"
+            );
+            async2.SetEnable(true).expect("SetEnable(true)");
+            assert!(async2.GetEnable().expect("GetEnable").as_bool());
+        }
+    }
+
+    /// `SetDatatypes`：请求 0 或 canonical 类型接受，需要转换的类型/未知 handle 拒绝。
+    #[test]
+    fn set_datatypes_accepts_canonical_rejects_conversion() {
+        let g = new_group();
+        let h = add_item_raw(&g, "Random.Int4", 1);
+        let handles = [h, h, h, 9999u32];
+        // 0(VT_EMPTY) → 保持 canonical；VT_I4 → 相同；VT_R8 → 需转换；未知 handle → 拒绝。
+        let requested = [0u16, VT_I4.0, VT_R8.0, 0u16];
+        let mut errs: *mut HRESULT = core::ptr::null_mut();
+        // SAFETY: g 同进程；数组/out 指针有效。
+        unsafe {
+            g.SetDatatypes(4, handles.as_ptr(), requested.as_ptr(), &raw mut errs)
+                .expect("SetDatatypes");
+            assert_eq!(*errs.add(0), S_OK, "VT_EMPTY 保持 canonical");
+            assert_eq!(*errs.add(1), S_OK, "与 canonical 相同");
+            assert_eq!(*errs.add(2), E_INVALIDARG, "需转换的类型拒绝");
+            assert_eq!(*errs.add(3), E_INVALIDARG, "未知 handle 拒绝");
+            CoTaskMemFree(Some(errs.cast()));
+        }
+    }
+
+    // ── CreateEnumerator / CloneGroup / EnumConnectionPoints ───────────────
+
+    /// `IOPCItemMgt::CreateEnumerator`：枚举 group 内 item 的 id / 句柄 / canonical 类型。
+    #[test]
+    fn create_enumerator_returns_item_attributes() {
+        use opc_da_client::bindings::da::tagOPCITEMATTRIBUTES;
+        let g = new_group();
+        let h1 = add_item_raw(&g, "Random.Int4", 11);
+        let h2 = add_item_raw(&g, "Random.Real8", 22);
+        let iid = IEnumOPCItemAttributes::IID;
+        // SAFETY: g 同进程；iid 有效。
+        let unk = unsafe { g.CreateEnumerator(&raw const iid) }.expect("CreateEnumerator");
+        let iter: IEnumOPCItemAttributes = unk.cast().expect("QI IEnumOPCItemAttributes");
+
+        let mut arr: *mut tagOPCITEMATTRIBUTES = core::ptr::null_mut();
+        let mut fetched = 0u32;
+        // SAFETY: Next 返回 CoTaskMemAlloc 数组（本测试负责逐项释放）。
+        unsafe {
+            iter.Next(10, &raw mut arr, &raw mut fetched).expect("Next");
+            assert_eq!(fetched, 2, "应枚举到 2 个 item");
+            let mut got: Vec<(u32, String, u16)> = Vec::new();
+            for i in 0..fetched as usize {
+                let a = &*arr.add(i);
+                got.push((
+                    a.hServer,
+                    pwstr_to_string(a.szItemID),
+                    a.vtCanonicalDataType,
+                ));
+                CoTaskMemFree(Some(a.szItemID.0.cast()));
+            }
+            CoTaskMemFree(Some(arr.cast()));
+            assert!(
+                got.iter()
+                    .any(|(h, id, vt)| *h == h1 && id == "Random.Int4" && *vt == VT_I4.0),
+                "应含 Random.Int4（VT_I4）: {got:?}"
+            );
+            assert!(
+                got.iter()
+                    .any(|(h, id, vt)| *h == h2 && id == "Random.Real8" && *vt == VT_R8.0),
+                "应含 Random.Real8（VT_R8）: {got:?}"
+            );
+
+            // Reset 后重新枚举应仍得到 2 个。
+            iter.Reset().expect("Reset");
+            iter.Next(10, &raw mut arr, &raw mut fetched)
+                .expect("Next after Reset");
+            assert_eq!(fetched, 2, "Reset 后应从头枚举");
+            for i in 0..fetched as usize {
+                CoTaskMemFree(Some((*arr.add(i)).szItemID.0.cast()));
+            }
+            CoTaskMemFree(Some(arr.cast()));
+        }
+    }
+
+    /// `CloneGroup`：复制 group state（周期）与 items 到独立新 group。
+    #[test]
+    fn clone_group_copies_state_and_items() {
+        use opc_da_client::bindings::da::tagOPCITEMATTRIBUTES;
+        let g = new_group();
+        let _h = add_item_raw(&g, "Bucket Brigade.Int4", 5);
+        let name: Vec<u16> = "copy\0".encode_utf16().collect();
+        let gs: IOPCGroupStateMgt = g.cast().expect("QI IOPCGroupStateMgt");
+        let iid = IOPCGroupStateMgt::IID;
+        // SAFETY: gs 同进程；name/iid 有效。
+        let cloned_unk =
+            unsafe { gs.CloneGroup(PCWSTR(name.as_ptr()), &raw const iid) }.expect("CloneGroup");
+        let cloned_gs: IOPCGroupStateMgt = cloned_unk.cast().expect("QI IOPCGroupStateMgt");
+        let mut rate = 0u32;
+        let mut active = BOOL::default();
+        let mut nm = PWSTR::null();
+        let mut tb = 0i32;
+        let mut db = 0.0f32;
+        let mut lc = 0u32;
+        let mut hc = 0u32;
+        let mut hs = 0u32;
+        // SAFETY: cloned_gs 同进程；8 个 out 指针有效。
+        unsafe {
+            cloned_gs
+                .GetState(
+                    &raw mut rate,
+                    &raw mut active,
+                    &raw mut nm,
+                    &raw mut tb,
+                    &raw mut db,
+                    &raw mut lc,
+                    &raw mut hc,
+                    &raw mut hs,
+                )
+                .expect("GetState");
+            assert_eq!(rate, 1000, "周期应被复制");
+            assert_eq!(pwstr_to_string(nm), "copy", "name 用 CloneGroup 的参数");
+            CoTaskMemFree(Some(nm.0.cast()));
+        }
+
+        // items 也复制：克隆 group 的枚举器看到同一个 item。
+        let im: IOPCItemMgt = cloned_unk.cast().expect("QI IOPCItemMgt");
+        let iid_enum = IEnumOPCItemAttributes::IID;
+        // SAFETY: im 同进程；iid_enum 有效。
+        let unk =
+            unsafe { im.CreateEnumerator(&raw const iid_enum) }.expect("CreateEnumerator on clone");
+        let iter: IEnumOPCItemAttributes = unk.cast().expect("QI IEnumOPCItemAttributes");
+        let mut arr: *mut tagOPCITEMATTRIBUTES = core::ptr::null_mut();
+        let mut fetched = 0u32;
+        // SAFETY: Next 分配数组，本测试释放。
+        unsafe {
+            iter.Next(10, &raw mut arr, &raw mut fetched).expect("Next");
+            assert_eq!(fetched, 1, "克隆 group 应含 1 个 item");
+            assert_eq!(
+                pwstr_to_string((*arr).szItemID),
+                "Bucket Brigade.Int4",
+                "item id 应被复制"
+            );
+            CoTaskMemFree(Some((*arr).szItemID.0.cast()));
+            CoTaskMemFree(Some(arr.cast()));
+        }
+    }
+
+    /// `EnumConnectionPoints`：group 只暴露 1 个连接点（`IOPCDataCallback`）。
+    #[test]
+    fn group_enum_connection_points_lists_data_cp() {
+        let g = new_group();
+        let cpc: IConnectionPointContainer = g.cast().expect("QI CPC");
+        // SAFETY: cpc 同进程。
+        let en = unsafe { cpc.EnumConnectionPoints() }.expect("EnumConnectionPoints");
+        let mut buf: [Option<IConnectionPoint>; 4] = std::array::from_fn(|_| None);
+        let mut fetched = 0u32;
+        // SAFETY: en 同进程；buf 容量 4。
+        let hr = unsafe { en.Next(&mut buf, &raw mut fetched) };
+        assert!(hr.is_ok(), "Next 应成功");
+        assert_eq!(fetched, 1, "group 只有 1 个连接点");
+        assert!(buf[0].is_some(), "应返回有效连接点");
     }
 }

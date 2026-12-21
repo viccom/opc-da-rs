@@ -23,8 +23,8 @@ const HOST: &str = "localhost";
 ///
 /// 1-13 核心（status/read/write/round-trip/subscribe/browse/properties/error_string/
 /// list_servers/write_tag_values/locale/client_name/shutdown）；14-20 补全 OpcProvider
-/// 其余方法（unsubscribe/unsubscribe_shutdown/set_subscription_rate/list_servers_with_details
-/// + 预期失败的 max_age/vqt/keep_alive——server 未实装 IOPCSyncIO2/IOPCGroupStateMgt2）。
+/// 其余方法（unsubscribe/unsubscribe_shutdown/set_subscription_rate/list_servers_with_details/
+/// max_age/vqt/keep_alive——后三者依赖 server 已实装的 IOPCSyncIO2 / IOPCGroupStateMgt2）。
 #[allow(clippy::too_many_lines)]
 pub async fn run_flat() -> (u32, u32) {
     let client = OpcDaClient::new(ComConnector::new(HOST)).expect("OpcDaClient init");
@@ -172,6 +172,36 @@ pub async fn run_flat() -> (u32, u32) {
             &mut passed,
             &mut failed,
             "browse 4 tag",
+            false,
+            &e.to_string(),
+        ),
+    }
+
+    // 6b. browse 过滤：data_type=VT_R8(5) → server 只返回 2 个 Real8 叶子。
+    let progress = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    match client
+        .browse_tags(&PROG_ID, 100, progress, sink, 5, 0)
+        .await
+    {
+        Ok(tags) if tags.len() == 2 && tags.iter().all(|t| t.contains("Real8")) => probe(
+            &mut passed,
+            &mut failed,
+            "browse datatype filter (VT_R8)",
+            true,
+            &format!("{} tag: {tags:?}", tags.len()),
+        ),
+        Ok(tags) => probe(
+            &mut passed,
+            &mut failed,
+            "browse datatype filter (VT_R8)",
+            false,
+            &format!("应只返回 2 个 Real8，实际 {}: {tags:?}", tags.len()),
+        ),
+        Err(e) => probe(
+            &mut passed,
+            &mut failed,
+            "browse datatype filter (VT_R8)",
             false,
             &e.to_string(),
         ),
@@ -393,28 +423,35 @@ pub async fn run_flat() -> (u32, u32) {
         ),
     }
 
-    // 18. read_tag_values_max_age（预期 Err：server 未实装 IOPCSyncIO2）。
+    // 18. read_tag_values_max_age（IOPCSyncIO2::ReadMaxAge）。
     match client
         .read_tag_values_max_age(&PROG_ID, vec!["Random.Int4".to_string()], 0)
         .await
     {
-        Ok(_) => probe(
+        Ok(values) if values.len() == 1 && values[0].quality == "Good" => probe(
+            &mut passed,
+            &mut failed,
+            "read_tag_values_max_age",
+            true,
+            &format!("{} value(s), quality={}", values.len(), values[0].quality),
+        ),
+        Ok(values) => probe(
             &mut passed,
             &mut failed,
             "read_tag_values_max_age",
             false,
-            "应失败（server 无 IOPCSyncIO2）但成功了",
+            &format!("返回 {} value(s)（期望 1 条 Good）", values.len()),
         ),
         Err(e) => probe(
             &mut passed,
             &mut failed,
             "read_tag_values_max_age",
-            true,
-            &format!("预期失败: {e}"),
+            false,
+            &e.to_string(),
         ),
     }
 
-    // 19. write_tag_value_vqt（预期 Err：server 未实装 IOPCSyncIO2）。
+    // 19. write_tag_value_vqt（IOPCSyncIO2::WriteVQT）。
     match client
         .write_tag_value_vqt(
             &PROG_ID,
@@ -425,41 +462,48 @@ pub async fn run_flat() -> (u32, u32) {
         )
         .await
     {
-        Ok(_) => probe(
+        Ok(w) if w.success => probe(
+            &mut passed,
+            &mut failed,
+            "write_tag_value_vqt",
+            true,
+            "VQT write ok",
+        ),
+        Ok(w) => probe(
             &mut passed,
             &mut failed,
             "write_tag_value_vqt",
             false,
-            "应失败（server 无 IOPCSyncIO2）但成功了",
+            &format!("write 失败: {:?}", w.error),
         ),
         Err(e) => probe(
             &mut passed,
             &mut failed,
             "write_tag_value_vqt",
-            true,
-            &format!("预期失败: {e}"),
+            false,
+            &e.to_string(),
         ),
     }
 
-    // 20. set_keep_alive（预期 Err：server 未实装 IOPCGroupStateMgt2）。
+    // 20. set_keep_alive（IOPCGroupStateMgt2::SetKeepAlive）。
     match client
         .subscribe(&PROG_ID, vec!["Random.Int4".to_string()], 500)
         .await
     {
         Ok(h) => match client.set_keep_alive(h.cookie, 5000).await {
-            Ok(_) => probe(
+            Ok(revised) => probe(
                 &mut passed,
                 &mut failed,
                 "set_keep_alive",
-                false,
-                "应失败（server 无 IOPCGroupStateMgt2）但成功了",
+                true,
+                &format!("revised={revised}ms"),
             ),
             Err(e) => probe(
                 &mut passed,
                 &mut failed,
                 "set_keep_alive",
-                true,
-                &format!("预期失败: {e}"),
+                false,
+                &e.to_string(),
             ),
         },
         Err(e) => probe(

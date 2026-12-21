@@ -1,7 +1,6 @@
 //! COM 编排：CLSID/ProgID 常量 + build_registration + run（复制库 bin 模板）。
 
 use std::path::Path;
-use std::time::Duration;
 
 use opc_da_client::bindings::da::{CATID_OPCDAServer10, CATID_OPCDAServer20, CATID_OPCDAServer30};
 use opc_da_server::class_factory::Factory;
@@ -10,8 +9,8 @@ use opc_da_server::objects::scheduler;
 use opc_da_server::registry::{ServerRegistration, register, unregister};
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, CoIncrementMTAUsage, CoInitializeSecurity, CoRegisterClassObject,
-    CoResumeClassObjects, EOAC_NONE, IClassFactory, REGCLS_MULTIPLEUSE, REGCLS_SUSPENDED,
-    RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IDENTIFY,
+    CoResumeClassObjects, CoRevokeClassObject, EOAC_NONE, IClassFactory, REGCLS_MULTIPLEUSE,
+    REGCLS_SUSPENDED, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IDENTIFY,
 };
 use windows::core::{GUID, Interface, Result};
 
@@ -119,7 +118,7 @@ pub fn run_server() -> Result<()> {
         )?;
         let ds: std::sync::Arc<dyn DataSource> = std::sync::Arc::new(SimDataSource::new(count));
         let factory: IClassFactory = Factory::new(ds).into();
-        let _cookie = CoRegisterClassObject(
+        let cookie = CoRegisterClassObject(
             &CLSID_OPC_DA_SIM,
             &factory,
             CLSCTX_LOCAL_SERVER,
@@ -141,9 +140,13 @@ pub fn run_server() -> Result<()> {
             "详细日志: {}\\logs\\opc-da-server-sim.log（debug 级，每日滚动）",
             exe_dir().display()
         );
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        // 优雅关停：console 控制事件置标志 → 广播 IOPCShutdown → 撤销类对象。
+        opc_da_server::shutdown::install_ctrl_handler();
+        opc_da_server::shutdown::wait_for_shutdown();
+        tracing::info!("opc-da-server-sim: shutting down (notifying clients)");
+        opc_da_server::objects::notify_all_shutdown("opc-da-server-sim shutting down");
+        CoRevokeClassObject(cookie)?;
+        Ok(())
     }
 }
 

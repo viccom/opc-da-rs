@@ -28,5 +28,5 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Registry"] }
+windows = { workspace = true, features = ["Win32_System_Registry", "Win32_System_Console"] }
 windows-core = { workspace = true }

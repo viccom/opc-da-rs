@@ -157,6 +157,20 @@ pub trait DataSource: Send + Sync {
     /// 写一个 item。返回 COM HRESULT（`S_OK` 成功 / `E_ACCESSDENIED` 只读 /
     /// `E_INVALIDARG` 类型不符）。
     fn write(&self, item_id: &str, value: &VARIANT) -> HRESULT;
+    /// 写值 + 可选 quality/timestamp（`IOPCSyncIO2::WriteVQT`）。
+    ///
+    /// `quality` / `timestamp` 为 `None` 表示 client 未指定该字段（保留数据源自身语义）。
+    /// 默认实现忽略两者、退化为 [`Self::write`]——不维护 VQT 的数据源无需改动；需要保留
+    /// 客户端指定的质量/时间戳（历史回填、测试注入）的数据源应覆盖此方法。
+    fn write_vqt(
+        &self,
+        item_id: &str,
+        value: &VARIANT,
+        _quality: Option<u16>,
+        _timestamp: Option<FILETIME>,
+    ) -> HRESULT {
+        self.write(item_id, value)
+    }
     /// 该 item 的规范元数据；未知 item 返回 `None`（`AddItems` 据此拒收）。
     fn item_meta(&self, item_id: &str) -> Option<ItemMeta>;
     /// 该 item 的 EU（工程单位）范围 `(min, max)`，deadband 百分比计算用。

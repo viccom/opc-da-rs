@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
-use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Com::{
+    CoAddRefServerProcess, CoReleaseServerProcess, IClassFactory, IClassFactory_Impl,
+};
 use windows::core::{BOOL, Error, GUID, IUnknown, Interface, Ref, Result, implement};
 
 use crate::data_source::DataSource;
@@ -57,9 +59,21 @@ impl IClassFactory_Impl for Factory_Impl {
     }
 
     fn LockServer(&self, lock: BOOL) -> Result<()> {
-        // TODO(后续阶段): 实装 LockServer——调 CoAddRefServerProcess/CoReleaseServerProcess
-        // 维持进程存活（配合 run_server 的 CoReleaseServerProcess()==0 优雅退出）。当前 no-op。
-        let _ = lock;
+        // COM 进程级引用计数：LockServer(TRUE) 增、FALSE 减。client 持有 server 对象期间
+        // 借此让 DCOM 知道"有人在用"（SCM 也据此判断能否回收进程）。
+        //
+        // 本 server 的退出仍由 console 关停信号驱动（`shutdown::wait_for_shutdown`），
+        // 不在计数归零时自动退出：OPC client 普遍长期持有连接，归零退出会在 client 两次
+        // 操作之间误杀进程。
+        //
+        // SAFETY: 两个 API 均为进程级原子计数，无指针参数，可从任意线程调用。
+        unsafe {
+            if lock.as_bool() {
+                CoAddRefServerProcess();
+            } else {
+                CoReleaseServerProcess();
+            }
+        }
         Ok(())
     }
 }

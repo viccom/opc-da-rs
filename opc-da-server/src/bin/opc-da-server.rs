@@ -6,7 +6,6 @@
 //! - 无参          启动服务循环：注册类对象 + 阻塞（被 SCM 经 `-Embedding` 拉起时）。
 
 use std::path::Path;
-use std::time::Duration;
 
 use opc_da_client::bindings::da::{CATID_OPCDAServer10, CATID_OPCDAServer20, CATID_OPCDAServer30};
 use opc_da_server::class_factory::{CLSID_OPC_DA_SERVER, Factory};
@@ -14,8 +13,8 @@ use opc_da_server::objects::scheduler;
 use opc_da_server::registry::{ServerRegistration, register, unregister};
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, CoIncrementMTAUsage, CoInitializeSecurity, CoRegisterClassObject,
-    CoResumeClassObjects, EOAC_NONE, IClassFactory, REGCLS_MULTIPLEUSE, REGCLS_SUSPENDED,
-    RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IDENTIFY,
+    CoResumeClassObjects, CoRevokeClassObject, EOAC_NONE, IClassFactory, REGCLS_MULTIPLEUSE,
+    REGCLS_SUSPENDED, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IDENTIFY,
 };
 use windows::core::{GUID, Interface, Result};
 
@@ -75,11 +74,11 @@ fn run_unregister() -> Result<()> {
     Ok(())
 }
 
-/// 服务循环：注册类对象 + 阻塞。
+/// 服务循环：注册类对象 + 阻塞到关停请求。
 ///
-/// 主循环 `sleep` 保持进程存活（让 worker 线程服务 `CoCreateInstance` 激活）。Ctrl+C 强退；
-/// 优雅退出（`CoReleaseServerProcess()==0` / `IOPCShutdown` → `CoRevokeClassObject`）待
-/// `LockServer` 接线后启用（见 `class_factory::LockServer` TODO）。
+/// 主循环阻塞保持进程存活（让 worker 线程服务 `CoCreateInstance` 激活）。除 Ctrl+C 外，
+/// Ctrl+Break / 关控制台 / 注销同样触发优雅退出：先向所有 `Advise` 了 `IOPCShutdown` 的
+/// client 广播关停原因，再撤销 class object 后退出。
 fn run_server() -> Result<()> {
     // SAFETY: COM 注册/恢复为标准 EXE server 启动序列。
     unsafe {
@@ -105,7 +104,7 @@ fn run_server() -> Result<()> {
         )?;
         let ds = opc_da_server::data_source::data_source_from_env();
         let factory: IClassFactory = Factory::new(ds).into();
-        let _cookie = CoRegisterClassObject(
+        let cookie = CoRegisterClassObject(
             &CLSID_OPC_DA_SERVER,
             &factory,
             CLSCTX_LOCAL_SERVER,
@@ -113,8 +112,12 @@ fn run_server() -> Result<()> {
         )?;
         CoResumeClassObjects()?;
         eprintln!("opc-da-server: serving (Ctrl+C 退出)");
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        opc_da_server::shutdown::install_ctrl_handler();
+        opc_da_server::shutdown::wait_for_shutdown();
+        // 优雅关停：先通知 client（它们可据此重连或提示用户），再撤销类对象。
+        eprintln!("opc-da-server: shutting down (notifying clients)");
+        opc_da_server::objects::notify_all_shutdown("opc-da-server shutting down");
+        CoRevokeClassObject(cookie)?;
     }
+    Ok(())
 }
