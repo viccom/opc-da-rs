@@ -188,7 +188,12 @@ impl IEnumOPCItemAttributes_Impl for ItemAttributesEnum_Impl {
             (start, n)
         };
         if n == 0 {
-            return Ok(());
+            // 未取到任何元素：celt==0 视为成功，否则按枚举器约定返回 S_FALSE。
+            return if celt == 0 {
+                Ok(())
+            } else {
+                Err(S_FALSE.into())
+            };
         }
         // SAFETY: CoTaskMemAlloc size_of*n，所有权交 client。
         let arr = unsafe {
@@ -205,6 +210,18 @@ impl IEnumOPCItemAttributes_Impl for ItemAttributesEnum_Impl {
         for i in 0..n {
             let snap = &self.items[start + i];
             let item_id = alloc_wide(&snap.item_id);
+            if item_id.is_null() {
+                // 宽串分配失败：回滚已写入元素（释放其 szItemID）与数组。
+                // SAFETY: 前 i 个元素已完整写入；数组由本函数分配。
+                unsafe {
+                    for k in 0..i {
+                        let prev = &*arr.add(k);
+                        windows::Win32::System::Com::CoTaskMemFree(Some(prev.szItemID.0.cast()));
+                    }
+                    windows::Win32::System::Com::CoTaskMemFree(Some(arr.cast()));
+                }
+                return Err(E_OUTOFMEMORY.into());
+            }
             // SAFETY: arr 含 n 个未初始化槽（未初始化裸内存）；i < n。
             // tagOPCITEMATTRIBUTES 含 VARIANT（Drop）→ 必须 ptr::write（`*p = v` 会 drop 未初始化旧值）。
             unsafe {
@@ -234,7 +251,12 @@ impl IEnumOPCItemAttributes_Impl for ItemAttributesEnum_Impl {
             *ppitemarray = arr;
             *pceltfetched = u32::try_from(n).unwrap_or(u32::MAX);
         }
-        Ok(())
+        // 取满 celt → S_OK；不足（到尾）→ S_FALSE（COM 枚举器约定）。
+        if n == celt as usize {
+            Ok(())
+        } else {
+            Err(S_FALSE.into())
+        }
     }
 
     fn Skip(&self, celt: u32) -> Result<()> {

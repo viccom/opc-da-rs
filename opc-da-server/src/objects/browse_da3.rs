@@ -110,8 +110,9 @@ pub fn browse_elements(
                 }
             }
         }
-    } else if want_leaf {
-        // flat 命名空间：根位置即全部叶子；分支过滤在 flat 下无元素。
+    } else if want_leaf && item_id.is_empty() {
+        // flat 命名空间：根位置（item_id 空）即全部叶子；指定某个 item id 时无子节点。
+        // 分支过滤在 flat 下无元素。
         for id in ds.namespace().leaves() {
             if keep(id) {
                 out.push(BrowseElement {
@@ -282,5 +283,14 @@ mod tests {
         let unknown = property_values(&ds, "Random.Int4", &[9999], true);
         assert_eq!(unknown.len(), 1);
         assert_eq!(unknown[0].hr, E_INVALIDARG);
+    }
+
+    /// A7：flat 命名空间对非空 item_id（叶子）返回空——叶子没有子节点。
+    #[test]
+    fn browse_elements_flat_nonempty_item_id_is_empty() {
+        let ds = flat();
+        assert!(browse_elements(&ds, "Random.Int4", FILTER_ALL, "").is_empty());
+        assert!(browse_elements(&ds, "Random.Int4", FILTER_ITEMS, "").is_empty());
+        assert_eq!(browse_elements(&ds, "", FILTER_ITEMS, "").len(), 4);
     }
 }

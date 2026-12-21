@@ -45,8 +45,6 @@ unsafe impl Sync for SharedUnknown {}
 struct Entry {
     /// group 名（`GetPublicGroupByName` 按此匹配）。
     name: String,
-    /// client 可见的 server group handle（`RemovePublicGroup` 用）。
-    h_server_group: u32,
     /// 是否已被 `IOPCPublicGroupStateMgt::MoveToPublic` 转为 public。
     public: bool,
     /// group 的 `IUnknown`（registry 持有的 AddRef）。
@@ -65,12 +63,11 @@ fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// 登记一个 group（`AddGroup` 调；此时它还是 private）。
-pub fn register(sched_key: u32, name: String, h_server_group: u32, unk: IUnknown) {
+pub fn register(sched_key: u32, name: String, unk: IUnknown) {
     locked(registry()).insert(
         sched_key,
         Entry {
             name,
-            h_server_group,
             public: false,
             unk: SharedUnknown(unk),
         },
@@ -84,14 +81,41 @@ pub fn unregister(sched_key: u32) {
 
 /// 把 group 标为 public（`IOPCPublicGroupStateMgt::MoveToPublic` 调）。
 ///
-/// 返回 `false` 表示该 group 未登记（例如 `CloneGroup` 的产物——它不经过 `AddGroup`）。
+/// 返回 `false` 表示该 group 未登记（例如 `CloneGroup` 的产物——它不经过 `AddGroup`）
+/// **或**已有另一个 public group 使用同名（public 名字必须唯一，否则按名查找不确定）。
 pub fn make_public(sched_key: u32) -> bool {
-    match locked(registry()).get_mut(&sched_key) {
-        Some(entry) => {
-            entry.public = true;
-            true
-        }
-        None => false,
+    let mut reg = locked(registry());
+    let Some(name) = reg.get(&sched_key).map(|e| e.name.clone()) else {
+        return false;
+    };
+    if reg
+        .iter()
+        .any(|(k, e)| *k != sched_key && e.public && e.name == name)
+    {
+        return false;
+    }
+    if let Some(entry) = reg.get_mut(&sched_key) {
+        entry.public = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// 是否已有**其它** public group 占用 `name`（`SetName` / `MoveToPublic` 的唯一性检查用）。
+pub fn name_taken_by_other(sched_key: u32, name: &str) -> bool {
+    locked(registry())
+        .iter()
+        .any(|(k, e)| *k != sched_key && e.public && e.name == name)
+}
+
+/// 改名（`IOPCGroupStateMgt::SetName` 调）：同步注册表里的名字；未登记则 no-op。
+///
+/// 调用方（`SetName`）已用 [`name_taken_by_other`] 拒绝与其它 public group 重名，
+/// 因此这里直接更新即可。
+pub fn rename(sched_key: u32, new_name: &str) {
+    if let Some(entry) = locked(registry()).get_mut(&sched_key) {
+        entry.name = new_name.to_string();
     }
 }
 
@@ -110,19 +134,27 @@ pub fn lookup_public(name: &str) -> Option<IUnknown> {
         .map(|e| e.unk.0.clone())
 }
 
-/// 按 handle 移除 public group 登记（`IOPCServerPublicGroups::RemovePublicGroup` 用）。
+/// 当前全部 public group 的名字（`CreateGroupEnumerator` 的 public/all scope 用）。
+pub fn public_names() -> Vec<String> {
+    locked(registry())
+        .values()
+        .filter(|e| e.public)
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+/// 按 `sched_key` 移除 public 登记（`IOPCServerPublicGroups::RemovePublicGroup` 用）。
 ///
+/// 调用方先用本 server 的 `handle → sched_key` 表定位（`hServerGroup` 跨 `ServerObj` 会重复，
+/// 不能直接按 handle 在进程级注册表匹配，否则会删到别的 client 的 public group）。
 /// 仅移除 registry 中的登记（public 可见性结束）；group 对象本身仍由持有它的 client 与
-/// 创建方 `ServerObj` 的引用维持。返回是否命中。
-pub fn remove_public_by_handle(h_server_group: u32) -> bool {
+/// 创建方 `ServerObj` 的引用维持。返回是否命中（未登记或不是 public → `false`）。
+pub fn remove_public(sched_key: u32) -> bool {
     let mut reg = locked(registry());
-    let Some(key) = reg
-        .iter()
-        .find(|(_, e)| e.public && e.h_server_group == h_server_group)
-        .map(|(k, _)| *k)
-    else {
-        return false;
-    };
-    reg.remove(&key);
-    true
+    if reg.get(&sched_key).is_some_and(|e| e.public) {
+        reg.remove(&sched_key);
+        true
+    } else {
+        false
+    }
 }

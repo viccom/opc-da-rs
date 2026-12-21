@@ -64,6 +64,9 @@ use crate::objects::enumerators::{
 const OPC_READABLE: u32 = 0x1;
 const OPC_WRITEABLE: u32 = 0x2;
 
+/// 服务端最小更新周期（ms）。`AddGroup` 与 `SetState` 都按此下限修订请求值。
+pub const MIN_UPDATE_RATE_MS: u32 = 100;
+
 /// OPC DA 错误码：item ID 不存在（`OPC_BASE=0xC0040000` + 7）。bindings 未导出，按规范值定义。
 #[allow(clippy::cast_possible_wrap)] // HRESULT 失败码用负 i32 表示（COM 约定）
 const OPC_E_INVALIDITEMID: HRESULT = HRESULT(0xC004_0007u32 as i32);
@@ -194,6 +197,16 @@ impl GroupInner {
     /// 回调总开关是否打开（`IOPCAsyncIO2::SetEnable`）。`false` → 不推送、不回调。
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// 当前 group 名（`SetName` 可改；`ServerObj` 按名字查找时实时读取）。
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// 当前更新周期（ms；`ServerObj::GetStatus` 估算带宽用）。
+    pub fn update_rate_ms(&self) -> u32 {
+        self.update_rate
     }
 }
 
@@ -338,6 +351,11 @@ impl GroupObj {
         self.sched_key
     }
 
+    /// 共享的内部状态句柄（`ServerObj` 用于按实时名字查找与带宽估算）。
+    pub(crate) fn inner_arc(&self) -> Arc<Mutex<GroupInner>> {
+        Arc::clone(&self.inner)
+    }
+
     /// 异步写公共尾部（`IOPCAsyncIO2::Write` 与 `IOPCAsyncIO3::WriteVQT` 共用）。
     ///
     /// 写本身已由调用方同步完成（内存数据源写很快）；这里只负责：`ppErrors` 全填
@@ -462,6 +480,47 @@ fn async_read_worker(
                     &values,
                     &qualities,
                     &timestamps,
+                );
+            }
+        }
+        // SAFETY: 匹配 CoInitializeEx。
+        unsafe { CoUninitialize() };
+    });
+}
+
+/// `AsyncIO2::Refresh2` 的后台 worker：抢事务所有权 → 读全部 active items →
+/// `OnDataChange(trans_id, ...)`。
+///
+/// 与 `async_read_worker` 同构，只是回调方法不同（Refresh 走 `OnDataChange`）。`Cancel2`
+/// 先抢到事务则不再投递回调（改发 `OnCancelComplete`）。
+fn async_refresh_worker(
+    data_source: Arc<dyn DataSource>,
+    data_sinks: Arc<Mutex<HashMap<u32, u32>>>,
+    txns: AsyncTxnTable,
+    inner: Arc<Mutex<GroupInner>>,
+    h_group: u32,
+    dwtransactionid: u32,
+    cancel_id: u32,
+) {
+    thread::spawn(move || {
+        // SAFETY: 线程入 MTA（GIT / sink proxy 调用需 COM 线程上下文）；失败忽略。
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let owned = locked(&txns)
+            .remove(&dwtransactionid)
+            .filter(|(cid, _)| *cid == cancel_id);
+        if let Some((_, frames)) = owned {
+            let (hclients, values, qualities, timestamps) = read_frames(&frames, &*data_source);
+            let enabled = locked(&inner).is_enabled();
+            let sinks = crate::objects::publisher::typed_sinks(&data_sinks);
+            if enabled && !sinks.is_empty() {
+                crate::objects::publisher::push_data_change(
+                    &sinks,
+                    h_group,
+                    &hclients,
+                    &values,
+                    &qualities,
+                    &timestamps,
+                    dwtransactionid,
                 );
             }
         }
@@ -1056,7 +1115,8 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
             // as_ref null → None（不改字段）；非 null 读值赋字段。
             unsafe {
                 if let Some(&rate) = prequestedupdaterate.as_ref() {
-                    inner.update_rate = rate;
+                    // 与 `AddGroup` 相同的下限修订（旧实现直接采纳 → 可设 1ms）。
+                    inner.update_rate = rate.max(MIN_UPDATE_RATE_MS);
                 }
                 if let Some(&a) = pactive.as_ref() {
                     inner.active = a.as_bool();
@@ -1087,9 +1147,19 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
         Ok(())
     }
 
+    /// `SetName`：改 group 名。
+    ///
+    /// 若本 group 已 public，且新名字已被另一个 public group 占用 → `E_INVALIDARG`
+    ///（保持 public 注册表"按名字唯一"的不变量）。改名后同步更新 public 注册表；
+    /// `ServerObj` 按名字查找是实时读 `GroupInner.name`，无需额外通知。
     fn SetName(&self, szname: &PCWSTR) -> Result<()> {
         let name = pwstr_to_string(PWSTR(szname.as_ptr().cast_mut()));
-        locked(&self.inner).name = name;
+        if crate::objects::public_groups::name_taken_by_other(self.sched_key, &name) {
+            tracing::debug!(method = "SetName", name = %name, "public group 重名，拒绝改名");
+            return Err(Error::from(E_INVALIDARG));
+        }
+        locked(&self.inner).name.clone_from(&name);
+        crate::objects::public_groups::rename(self.sched_key, &name);
         Ok(())
     }
 
@@ -1108,7 +1178,7 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
         }
         let name = pwstr_to_string(PWSTR(szname.as_ptr().cast_mut()));
         // 快照源 group state + items（两次短锁，之间无外部调用）。
-        let (active, rate, time_bias, deadband, locale, h_client) = {
+        let (active, rate, time_bias, deadband, locale, h_client, keep_alive, enabled) = {
             let inner = locked(&self.inner);
             (
                 inner.active,
@@ -1117,6 +1187,8 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
                 inner.percent_deadband,
                 inner.locale,
                 inner.h_client_group,
+                inner.keep_alive,
+                inner.enabled,
             )
         };
         let items: Vec<ClonedItem> = {
@@ -1151,6 +1223,8 @@ impl IOPCGroupStateMgt_Impl for GroupObj_Impl {
         );
         {
             let mut inner = locked(&cloned.inner);
+            inner.keep_alive = keep_alive;
+            inner.enabled = enabled;
             for item in items {
                 let h = inner.alloc_handle();
                 inner.items.insert(
@@ -1686,11 +1760,15 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
         Ok(())
     }
 
+    /// `Refresh2`：异步全量刷新（绕过 deadband）。
+    ///
+    /// 登记事务（`txns`，与 `Read` 共用表，key 是 client 的 `dwTransactionID`）后由后台
+    /// worker 读全部 active item 并投递 `OnDataChange(trans_id, ...)`；返回的 cancel id 可被
+    /// `Cancel2` 取消（抢到事务则不再投递回调、改发 `OnCancelComplete`）。
+    ///
+    /// `dwSource`（CACHE/DEVICE）忽略：数据源无缓存之分。
     fn Refresh2(&self, _dwsource: tagOPCDATASOURCE, dwtransactionid: u32) -> Result<u32> {
-        // dwsource（CACHE/DEVICE）忽略：SimDataSource 无 cache/device 之分。CancelID 仅满足
-        // "唯一标识事务"契约——Refresh2 同步推送，返回时已完成；Cancel2 暂 nyi（无实际取消）。
-        let cancel_id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
-        // 全推（绕过 deadband）：snapshot active → 读全部 → push。client 主动刷新要当前全量。
+        // 全推（绕过 deadband）：snapshot active → 交给 worker 读 + push。client 主动刷新要当前全量。
         let (h_group, frames) = {
             let inner = locked(&self.inner);
             // OPC DA 规范：非活动组 / 回调被 SetEnable(FALSE) 关闭时 Refresh2 返回 E_FAIL。
@@ -1699,22 +1777,19 @@ impl IOPCAsyncIO2_Impl for GroupObj_Impl {
             }
             inner.snapshot_active_for_publish()
         };
+        let cancel_id = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
         if frames.is_empty() {
             return Ok(cancel_id);
         }
-        let sinks = crate::objects::publisher::typed_sinks(&self.data_sinks);
-        if sinks.is_empty() {
-            return Ok(cancel_id);
-        }
-        let (hclients, values, qualities, timestamps) = read_frames(&frames, &*self.data_source);
-        crate::objects::publisher::push_data_change(
-            &sinks,
+        locked(&self.txns).insert(dwtransactionid, (cancel_id, frames));
+        async_refresh_worker(
+            Arc::clone(&self.data_source),
+            Arc::clone(&self.data_sinks),
+            Arc::clone(&self.txns),
+            Arc::clone(&self.inner),
             h_group,
-            &hclients,
-            &values,
-            &qualities,
-            &timestamps,
             dwtransactionid,
+            cancel_id,
         );
         Ok(cancel_id)
     }
@@ -2688,7 +2763,7 @@ mod tests {
             )
             .expect("SetState");
         }
-        assert_eq!(revised, 250, "revised = requested（无最小 rate 约束）");
+        assert_eq!(revised, 250, "revised = requested（250 ≥ 最小周期 100）");
 
         // GetState 验证 update_rate/active 已改。
         let mut rate = 0u32;
@@ -2961,14 +3036,22 @@ mod tests {
         // SAFETY: cp 同进程；sink_unk 有效 IUnknown。返回 cookie（测试不验证，仅确认 Advise 成功）。
         let _cookie = unsafe { cp.Advise(&sink_unk) }.expect("Advise");
 
-        // Refresh2(dwTransactionID=12345)——同步推送（返回前 OnDataChange 已调）。
+        // Refresh2(dwTransactionID=12345)——异步：worker 线程投递 OnDataChange（轮询 ≤2s）。
         let async2: IOPCAsyncIO2 = g.cast::<IOPCAsyncIO2>().expect("QI AsyncIO2");
-        // SAFETY: async2 同进程；Refresh2 内同步调 publisher::push_data_change → sink.OnDataChange。
+        // SAFETY: async2 同进程；参数为标量。
         let cancel_id = unsafe { async2.Refresh2(OPC_DS_DEVICE, 12345) }.expect("Refresh2");
         assert!(cancel_id >= 1, "cancel id 应非 0（从 1 起）");
 
         // 验证 sink 收到 OnDataChange(12345, count=1 active only)。
-        let captured = *locked(&last);
+        let mut captured = None;
+        for _ in 0..100 {
+            let c = *locked(&last);
+            if c.is_some() {
+                captured = c;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let (tid, _hgroup, count) = captured.expect("Refresh2 应触发 OnDataChange");
         assert_eq!(tid, 12345, "dwTransactionID 应透传到 OnDataChange");
         assert_eq!(count, 1, "只推 1 个 active item（inactive 过滤）");
@@ -3248,9 +3331,19 @@ mod tests {
 
         // 订阅仍有效：Refresh2 应推全部 3 个 active item（新点也进推送集合）。
         let async2: IOPCAsyncIO2 = g.cast::<IOPCAsyncIO2>().expect("QI AsyncIO2");
-        // SAFETY: async2 同进程；Refresh2 内同步调 sink.OnDataChange。
+        // SAFETY: async2 同进程；参数为标量。
         let _ = unsafe { async2.Refresh2(OPC_DS_DEVICE, 999) }.expect("Refresh2");
-        let (tid, _hgroup, count) = locked(&last).expect("Refresh2 应触发 OnDataChange");
+        // 异步投递：轮询等待（≤2s）。
+        let mut captured = None;
+        for _ in 0..100 {
+            let c = *locked(&last);
+            if c.is_some() {
+                captured = c;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (tid, _hgroup, count) = captured.expect("Refresh2 应触发 OnDataChange");
         assert_eq!(tid, 999, "dwTransactionID 透传");
         assert_eq!(count, 3, "两批 item 都应被推送");
     }
@@ -4069,6 +4162,135 @@ mod tests {
             assert!(!(*flags).as_bool(), "关闭后应回读 false");
             CoTaskMemFree(Some(flags.cast()));
             CoTaskMemFree(Some(berrs2.cast()));
+        }
+    }
+
+    // ── A 类修复回归 ──────────────────────────────────────────────────────
+
+    /// A3：`SetState` 请求低于服务端下限的周期 → 按 `MIN_UPDATE_RATE_MS` 修订并回读。
+    #[test]
+    fn set_state_clamps_update_rate_to_minimum() {
+        let g = new_group();
+        let mgt: IOPCGroupStateMgt = g.cast().expect("QI IOPCGroupStateMgt");
+        let requested = 1u32;
+        let mut revised = 0u32;
+        // SAFETY: mgt 同进程；指针有效；其余 in 指针 null=不改。
+        unsafe {
+            mgt.SetState(
+                &raw const requested,
+                &raw mut revised,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+            )
+            .expect("SetState");
+        }
+        assert_eq!(revised, MIN_UPDATE_RATE_MS, "1ms 请求应被修订为最小周期");
+        let mut rate = 0u32;
+        let mut active = BOOL::default();
+        let mut name = PWSTR::null();
+        let mut tb = 0i32;
+        let mut pd = 0.0f32;
+        let mut lc = 0u32;
+        let mut hc = 0u32;
+        let mut hs = 0u32;
+        // SAFETY: mgt 同进程；8 个 out 指针有效。
+        unsafe {
+            mgt.GetState(
+                &raw mut rate,
+                &raw mut active,
+                &raw mut name,
+                &raw mut tb,
+                &raw mut pd,
+                &raw mut lc,
+                &raw mut hc,
+                &raw mut hs,
+            )
+            .expect("GetState");
+            assert_eq!(rate, MIN_UPDATE_RATE_MS, "GetState 应回读修订后的周期");
+            CoTaskMemFree(Some(name.0.cast()));
+        }
+    }
+
+    /// A5：`CloneGroup` 复制 `keep_alive` 与 `enabled`。
+    #[test]
+    fn clone_group_copies_keep_alive_and_enabled() {
+        let g = new_group();
+        let _h = add_item_raw(&g, "Random.Int4", 1);
+        let gs2: IOPCGroupStateMgt2 = g.cast().expect("QI IOPCGroupStateMgt2");
+        let async2: IOPCAsyncIO2 = g.cast().expect("QI IOPCAsyncIO2");
+        // SAFETY: 同进程；标量参数。
+        unsafe {
+            gs2.SetKeepAlive(5000).expect("SetKeepAlive");
+            async2.SetEnable(false).expect("SetEnable(false)");
+        }
+        let gs: IOPCGroupStateMgt = g.cast().expect("QI IOPCGroupStateMgt");
+        let name: Vec<u16> = "copy-ka ".encode_utf16().collect();
+        // SAFETY: gs 同进程；name/riid 有效。
+        let cloned = unsafe { gs.CloneGroup(PCWSTR(name.as_ptr()), &IOPCGroupStateMgt::IID) }
+            .expect("CloneGroup");
+        let c_gs2: IOPCGroupStateMgt2 = cloned.cast().expect("QI cloned IOPCGroupStateMgt2");
+        let c_async2: IOPCAsyncIO2 = cloned.cast().expect("QI cloned IOPCAsyncIO2");
+        // SAFETY: 同上。
+        unsafe {
+            assert_eq!(
+                c_gs2.GetKeepAlive().expect("GetKeepAlive"),
+                5000,
+                "keep_alive 应被复制"
+            );
+            assert!(
+                !c_async2.GetEnable().expect("GetEnable").as_bool(),
+                "enabled 应被复制"
+            );
+        }
+    }
+
+    /// A2：`Refresh2` 返回的 cancel id 可被 `Cancel2` 取消（取消成功则不再投递回调）。
+    #[test]
+    fn cancel2_cancels_refresh2() {
+        use windows::Win32::System::Com::IConnectionPointContainer;
+        let g = new_group();
+        let _h = add_item_raw(&g, "Random.Int4", 1);
+        let last: Arc<Mutex<Option<(u32, u32, u32)>>> = Arc::new(Mutex::new(None));
+        let last_read: Arc<Mutex<Option<(u32, u32, u32)>>> = Arc::new(Mutex::new(None));
+        let sink: IOPCDataCallback = CapturingSink {
+            last: Arc::clone(&last),
+            last_read: Arc::clone(&last_read),
+        }
+        .into();
+        let cpc: IConnectionPointContainer = g.cast().expect("QI CPC");
+        let iid_dc = IOPCDataCallback::IID;
+        // SAFETY: cpc 同进程；iid_dc 有效 GUID。
+        let cp =
+            unsafe { cpc.FindConnectionPoint(&raw const iid_dc) }.expect("FindConnectionPoint");
+        let sink_unk: IUnknown = sink.cast().expect("cast IUnknown");
+        // SAFETY: cp/sink_unk 有效。
+        let _cookie = unsafe { cp.Advise(&sink_unk) }.expect("Advise");
+
+        let async2: IOPCAsyncIO2 = g.cast().expect("QI IOPCAsyncIO2");
+        // SAFETY: async2 同进程；标量参数。
+        let cancel_id = unsafe { async2.Refresh2(OPC_DS_DEVICE, 4242) }.expect("Refresh2");
+        let cancelled = unsafe { async2.Cancel2(cancel_id) };
+        if cancelled.is_ok() {
+            // 取消成功：确认没有迟到回调。
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(
+                locked(&last).is_none(),
+                "已取消的 Refresh2 不应再投递 OnDataChange"
+            );
+        } else {
+            // worker 先完成（极端竞态）：应能等到回调。
+            let mut got = false;
+            for _ in 0..100 {
+                if locked(&last).is_some() {
+                    got = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(got, "未取消成功的 Refresh2 应投递 OnDataChange");
         }
     }
 }
