@@ -24,8 +24,12 @@ jobs:
         shell: bash
         run: rm -f .cargo/config.toml
 
-      - name: Install Rust (stable, satisfies MSRV 1.93.1 / edition 2024)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned to the same version as rust-toolchain.toml at the repo root, so local and
+      # CI run the same clippy/rustfmt. A floating `@stable` let the runner pick up 1.100
+      # while the local 1.97 clippy passed the same code (7 new clippy errors). Bump the
+      # toml file and both workflows together.
+      - name: Install Rust (pinned 1.100.1 = rust-toolchain.toml; MSRV 1.93.1 / edition 2024)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
           targets: i686-pc-windows-msvc   # 32 位 sim——兼容只注册 32 位 CATID 的 OPC client

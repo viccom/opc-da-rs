@@ -22,8 +22,9 @@ jobs:
         shell: bash
         run: rm -f .cargo/config.toml
 
-      - name: Install Rust (stable, satisfies MSRV 1.93.1 / edition 2024)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned to the same version as rust-toolchain.toml at the repo root (see ci.yml).
+      - name: Install Rust (pinned 1.100.1 = rust-toolchain.toml; MSRV 1.93.1 / edition 2024)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: i686-pc-windows-msvc
 

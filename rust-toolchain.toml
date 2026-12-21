@@ -1,0 +1,9 @@
+# 开发 / CI 工具链钉死，本地与 GitHub Actions（ci.yml / release.yml 的
+# dtolnay/rust-toolchain@<同版本>）跑同一份 clippy / rustfmt。
+# 浮动 stable 的教训（2026-12-21）：本地 1.97.1 clippy 通过，CI 解析到 1.100.1 后同一提交
+# 报 7 个 clippy error。升级时三处一起改：本文件 + 两个 workflow 的 @<版本>。
+# 仅约束开发环境；各 crate 的 MSRV 仍是 Cargo.toml 的 rust-version = 1.93.1。
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["i686-pc-windows-msvc"]
