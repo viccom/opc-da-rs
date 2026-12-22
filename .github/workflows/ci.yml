@@ -18,11 +18,12 @@ jobs:
 
       # The repo ships a machine-specific MSVC linker path in .cargo/config.toml
       # (pinned to a local 14.41.34120 install). The GitHub runner has a different
-      # MSVC version, so this absolute path would break linking. Remove it and let
-      # rustup's MSVC toolchain discover link.exe via the runner's VS install.
+      # MSVC version, so this absolute path would break linking. Drop only the
+      # `linker =` lines and let rustup's MSVC toolchain discover link.exe via the
+      # runner's VS install; keep the rustflags (gpui-kit needs the 8 MB stack).
       - name: Remove machine-specific linker config
         shell: bash
-        run: rm -f .cargo/config.toml
+        run: sed -i '/^linker = /d' .cargo/config.toml && cat .cargo/config.toml
 
       # Pinned to the same version as rust-toolchain.toml at the repo root, so local and
       # CI run the same clippy/rustfmt. A floating `@stable` let the runner pick up 1.100
@@ -84,6 +85,18 @@ jobs:
         with:
           name: opc-da-desktop-windows-x64
           path: target/release/opc-da-desktop.exe
+          if-no-files-found: error
+
+      # Native GPUI (gpui-kit) client. x64 only: gpui-kit does not ship a 32-bit
+      # Windows build. First build compiles the GPUI dependency tree (~5-10 min).
+      - name: Build opc-da-gpui (GUI)
+        run: cargo build --release --locked -p opc-da-gpui
+
+      - name: Upload opc-da-gpui.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: opc-da-gpui-windows-x64
+          path: target/release/opc-da-gpui.exe
           if-no-files-found: error
 
       # OPC DA simulation server（对标 Matrikon.OPC.Simulation）。x64 + x86 两位宽：

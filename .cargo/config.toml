@@ -1,7 +1,11 @@
 # MSVC linkers (Visual Studio 2022 Build Tools on this machine).
 # Adjust the MSVC/<version> segment if your install differs.
+#
+# CI (GitHub Actions) 删除下面的 linker = 行（runner 的 MSVC 版本不同），但保留 rustflags：
+# gpui-kit 在 Windows 上主线程跑大 future，需要 8 MB 栈（与 gpui-kit 自身 .cargo/config.toml 一致）。
 [target.x86_64-pc-windows-msvc]
 linker = "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.41.34120/bin/Hostx64/x64/link.exe"
+rustflags = ["-C", "link-arg=/STACK:8000000"]
 
 [target.i686-pc-windows-msvc]
 linker = "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.41.34120/bin/Hostx64/x86/link.exe"

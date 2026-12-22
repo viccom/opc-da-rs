@@ -20,7 +20,7 @@ jobs:
 
       - name: Remove machine-specific linker config
         shell: bash
-        run: rm -f .cargo/config.toml
+        run: sed -i '/^linker = /d' .cargo/config.toml
 
       # Pinned to the same version as rust-toolchain.toml at the repo root (see ci.yml).
       - name: Install Rust (pinned 1.100.1 = rust-toolchain.toml; MSRV 1.93.1 / edition 2024)

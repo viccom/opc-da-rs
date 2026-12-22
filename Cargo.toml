@@ -4,6 +4,7 @@ members = [
     "opc-da-client",
     "opc-da-client-test",
     "opc-da-desktop",
+    "opc-da-gpui",
     "opc-da-server",
     "opc-da-server-sim",
 ]
@@ -66,3 +67,20 @@ uninlined_format_args = "allow"
 unsafe_code = "allow"
 unreachable_pub = "allow"
 unused_imports = "warn"
+
+# ─── Profiles ───
+# 依赖在 dev 构建里优化：未优化的 GPUI 渲染会明显卡顿（gpui-kit 自身 workspace 与同框架的 Arke
+# 都这么做）。只优化依赖（`"*"`），workspace 自身 crate 保持 debug 以便调试。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# release：thin LTO + 单 codegen unit 换体积/性能；去掉符号表不花构建时间。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"

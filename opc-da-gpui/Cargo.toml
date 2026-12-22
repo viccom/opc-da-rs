@@ -1,0 +1,41 @@
+[package]
+name = "opc-da-gpui"
+authors.workspace = true
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Native GPUI (gpui-kit) desktop GUI for browsing, subscribing, and visualizing OPC DA tags on Windows"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["opc", "opc-da", "gpui", "gui", "windows", "scada"]
+categories = ["gui", "network-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+opc-da-client = { path = "../opc-da-client" }
+# 单依赖：gpui-kit 自带 GPUI + gpui-base + gpui-component + Lucide 图标资产。
+gpui-kit = "1.1"
+# opc-da-client 的 async API 依赖 tokio（time/oneshot/spawn），而 GPUI 用自己的 executor；
+# 本 crate 托管一个进程级 tokio runtime（src/runtime.rs）桥接两者。
+tokio = { workspace = true, features = ["time", "macros"] }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+tracing-appender-localtime = "0.2.4"
+thiserror = { workspace = true }
+chrono = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# 读取系统 UI 语言（GetUserDefaultUILanguage）做中英文切换。
+windows = { workspace = true, features = ["Win32_Globalization"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# 把 assets/icon.ico 编译进 exe（资源管理器 / 任务栏图标）。
+winresource = "0.1"
+
+[dev-dependencies]
+gpui-kit = { version = "1.1", features = ["test-support"] }
+
+# Windows-only at runtime（OPC DA 基于 COM/DCOM），非 Windows 由 main.rs 的 compile_error! 拒编译。
