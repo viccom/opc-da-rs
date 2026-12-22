@@ -1,6 +1,7 @@
 //! COM 编排：CLSID/ProgID 常量 + build_registration + 配置解析 + run_server。
 
 use std::path::Path;
+use std::time::Duration;
 
 use opc_da_server::class_factory::Factory;
 use opc_da_server::data_source::DataSource;
@@ -16,6 +17,9 @@ pub const CLSID_OPC_DA_SIM: GUID = GUID::from_u128(0xb1c2_d3e4_f5a6_0718_293a_4b
 const PROG_ID: &str = "opc-da-rs.Sim.1";
 const VIPROG_ID: &str = "opc-da-rs.Sim";
 const DESCRIPTION: &str = "opc-da-rs OPC DA Simulation Server";
+
+/// 命名停止事件的应用名（库会补 `Local\<app>-stop-<x86|x64>`）。
+const STOP_EVENT_APP: &str = "opc-da-server-sim";
 
 /// tag count 默认值 / 合法范围。
 const DEFAULT_COUNT: usize = 100;
@@ -158,13 +162,15 @@ pub fn run_server() -> Result<()> {
     // 区分 SCM 启动（-Embedding，client 连接触发）vs 手动启动（终端跑）。多实例诊断用。
     let launched_by_scm = std::env::args()
         .any(|a| a.eq_ignore_ascii_case("-Embedding") || a.eq_ignore_ascii_case("/Embedding"));
-    opc_da_server::runtime::serve(
+    let stop_event = opc_da_server::shutdown::stop_event_name(STOP_EVENT_APP);
+    opc_da_server::runtime::serve_with_stop_event(
         CLSID_OPC_DA_SIM,
         &factory,
         "opc-da-server-sim shutting down",
+        &stop_event,
         || {
             tracing::info!(
-                "opc-da-server-sim: serving (ProgID={}, {} tags, count={}, pid={}, launched_by={}, Ctrl+C 退出)",
+                "opc-da-server-sim: serving (ProgID={}, {} tags, count={}, pid={}, launched_by={}, Ctrl+C 或 /Stop 退出)",
                 PROG_ID,
                 total_tags(count),
                 count,
@@ -176,10 +182,34 @@ pub fn run_server() -> Result<()> {
                 |dir| format!("{}\\logs\\opc-da-server-sim.log", dir.display()),
             );
             tracing::info!("详细日志: {log_hint}（debug 级，每日滚动，最多保留 7 份）");
+            tracing::info!(event = %stop_event, "优雅停止: opc-da-server-sim.exe /Stop");
         },
         || tracing::info!("opc-da-server-sim: shutting down (notifying clients)"),
     )?;
     Ok(())
+}
+
+/// `/Stop`：置位命名事件并等待本位数所有模拟器实例退出（最多 10 s）。
+pub fn run_stop() -> Result<()> {
+    let name = opc_da_server::shutdown::stop_event_name(STOP_EVENT_APP);
+    if !opc_da_server::shutdown::signal_stop(&name)? {
+        crate::stderr_line(format_args!(
+            "opc-da-server-sim: not running (no stop event {name})"
+        ));
+        return Ok(());
+    }
+    crate::stderr_line(format_args!(
+        "opc-da-server-sim: stop requested (event {name}), waiting up to 10 s..."
+    ));
+    if opc_da_server::shutdown::wait_until_stopped(&name, Duration::from_secs(10)) {
+        crate::stderr_line(format_args!("opc-da-server-sim: stopped"));
+        Ok(())
+    } else {
+        Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            format!("stop timed out after 10 s (event {name} still present)"),
+        ))
+    }
 }
 
 #[cfg(test)]

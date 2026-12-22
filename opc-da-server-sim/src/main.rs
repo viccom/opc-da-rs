@@ -5,6 +5,7 @@
 //! 命令行：
 //! - `/RegServer`   写 HKCR 注册项（需管理员），注册后退出。
 //! - `/UnregServer` 清注册项（幂等）。
+//! - `/Stop`        通过命名事件优雅停止本位数（x86 / x64）所有模拟器实例，最多等 10 s。
 //! - 无参          启动服务循环。tag 数量优先读 exe 同目录 `opc-da-server-sim.ini`
 //!   的 `count = <N>` 行；文件缺失/非法时 fallback env `OPC_DA_SIM_COUNT`；再 fallback 默认 100。
 //!
@@ -40,11 +41,13 @@ pub(crate) fn stderr_line(args: std::fmt::Arguments<'_>) {
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // 注册/注销不初始化日志（不需要日志、也不应在 exe 目录侧写 logs/）。
+    // 注册/注销/停止不初始化日志（不需要日志、也不应在 exe 目录侧写 logs/）。
     let result = if args.iter().any(|a| a.eq_ignore_ascii_case("/RegServer")) {
         runtime::run_register()
     } else if args.iter().any(|a| a.eq_ignore_ascii_case("/UnregServer")) {
         runtime::run_unregister()
+    } else if args.iter().any(|a| a.eq_ignore_ascii_case("/Stop")) {
+        runtime::run_stop()
     } else {
         init_tracing();
         runtime::run_server()

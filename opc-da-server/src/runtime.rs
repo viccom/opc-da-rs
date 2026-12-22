@@ -16,12 +16,8 @@ use windows::core::{GUID, Result};
 
 /// 注册类对象并阻塞服务，直到收到控制台关停请求。
 ///
-/// - 启动全局推送调度器（tick + N=逻辑核数 worker，均 MTA）；
-/// - `CoInitializeSecurity` 用标准 OPC DA server 配置：`CONNECT` 认证级 + `IDENTIFY` 模拟 +
-///   `EOAC_NONE`（本机/远程 client 均可连接；远程 DCOM 需匹配 client 认证级）；
-/// - `on_ready` 在类对象已恢复（可被激活）后调用，用于打印 "serving" 之类就绪信息；
-/// - 关停时先调用 `on_shutdown`（调用方打印自己的关停提示），再向所有 `Advise` 了
-///   `IOPCShutdown` 的 client 广播 `shutdown_reason`，最后撤销类对象后返回（`main` 随即退出进程）。
+/// 等价于 [`serve_with_stop_event`] 但不创建命名停止事件（仅 Ctrl+C / 关控制台可停）。
+/// 无控制台的 release / SCM 进程应使用 [`serve_with_stop_event`]。
 ///
 /// # Errors
 ///
@@ -37,6 +33,67 @@ where
     F: FnOnce(),
     S: FnOnce(),
 {
+    serve_impl(clsid, factory, shutdown_reason, None, on_ready, on_shutdown)
+}
+
+/// 注册类对象并阻塞服务，直到控制台信号或命名停止事件（`/Stop`）任一触发。
+///
+/// - 命名事件在注册类对象**之前**创建，因此启动期间执行 `/Stop` 也不会漏掉；
+/// - 事件为手动重置，同会话内所有同名实例共享，一次 `/Stop` 停止全部实例；
+/// - 收到信号后与 Ctrl+C 路径一致：`on_shutdown` → 广播 `IOPCShutdown` → 撤销类对象。
+///
+/// `stop_event` 建议由 [`crate::shutdown::stop_event_name`] 生成（按位数区分实例）。
+///
+/// # Errors
+///
+/// COM 初始化 / 安全设置 / 类对象注册 / 撤销失败时返回原始 COM 错误。事件创建失败只告警，
+/// 退化为仅控制台信号。
+pub fn serve_with_stop_event<F, S>(
+    clsid: GUID,
+    factory: &IClassFactory,
+    shutdown_reason: &str,
+    stop_event: &str,
+    on_ready: F,
+    on_shutdown: S,
+) -> Result<()>
+where
+    F: FnOnce(),
+    S: FnOnce(),
+{
+    serve_impl(
+        clsid,
+        factory,
+        shutdown_reason,
+        Some(stop_event),
+        on_ready,
+        on_shutdown,
+    )
+}
+
+fn serve_impl<F, S>(
+    clsid: GUID,
+    factory: &IClassFactory,
+    shutdown_reason: &str,
+    stop_event: Option<&str>,
+    on_ready: F,
+    on_shutdown: S,
+) -> Result<()>
+where
+    F: FnOnce(),
+    S: FnOnce(),
+{
+    // 先于类对象注册创建事件：启动窗口期内的 `/Stop` 也会被保留（手动重置，不会丢）。
+    let stop_event = stop_event.and_then(|name| match crate::shutdown::StopEvent::create(name) {
+        Ok(event) => {
+            tracing::info!(event = name, "named stop event ready");
+            Some(event)
+        }
+        Err(e) => {
+            tracing::warn!(event = name, error = %e, "failed to create named stop event");
+            None
+        }
+    });
+
     // SAFETY: 标准 EXE server 启动序列（见模块文档）：
     // - `CoIncrementMTAUsage` 让本线程/进程加入 MTA（幂等）；
     // - `CoInitializeSecurity` 在 COM 初始化后、任何 COM 激活前只调用一次（cauthn=-1 让
@@ -69,7 +126,10 @@ where
     };
     on_ready();
     crate::shutdown::install_ctrl_handler();
-    crate::shutdown::wait_for_shutdown();
+    match &stop_event {
+        Some(event) => crate::shutdown::wait_for_shutdown_with_event(event),
+        None => crate::shutdown::wait_for_shutdown(),
+    }
     on_shutdown();
     crate::objects::notify_all_shutdown(shutdown_reason);
     // SAFETY: cookie 来自上面的 CoRegisterClassObject，且类对象此刻仍有效。

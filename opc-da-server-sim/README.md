@@ -25,8 +25,8 @@
 opc-da-server-sim/
 ├── Cargo.toml          # name=opc-da-server-sim；deps: opc-da-server, tracing, tracing-subscriber, tracing-appender-localtime, windows
 └── src/
-    ├── main.rs         # cfg(target_os=windows) 门控 + args(/RegServer /UnregServer) + main() + 日志初始化
-    ├── runtime.rs      # CLSID/ProgID 常量 + build_registration + ini/env count 解析 + run_server（调用库 runtime::serve）
+    ├── main.rs         # cfg(target_os=windows) 门控 + args(/RegServer /UnregServer /Stop) + main() + 日志初始化
+    ├── runtime.rs      # CLSID/ProgID 常量 + build_registration + ini/env count 解析 + run_server（库 runtime::serve_with_stop_event）
     ├── data_source.rs  # SimDataSource: DataSource trait 实现 + WriteSlot(VQT) + read/write/write_vqt
     ├── tags.rs         # TagType 表 + expand_ids(count)/total_tags + build_namespace_tree（按 '.' Trie 建树）
     └── waveform.rs     # enum TagKind + value() 纯函数生成器
@@ -82,8 +82,24 @@ target\debug\opc-da-server-sim.exe
 经 SCM 拉起都不会创建控制台窗口，启动/运行信息只写 exe 同目录的文件日志。调试构建
 （`cargo build`，未启用 `windows_subsystem`）保留控制台，Ctrl+C 会监听 console 控制事件 →
 向已 `Advise` `IOPCShutdown` 的 client 广播 `opc-da-server-sim shutting down` → 撤销类对象后
-退出（由库 `runtime::serve` 统一实现；`LockServer` 已接 `CoAddRefServerProcess` /
+退出（由库 `runtime::serve_with_stop_event` 统一实现；`LockServer` 已接 `CoAddRefServerProcess` /
 `CoReleaseServerProcess`）。
+
+### 优雅停止（`/Stop`）
+
+release / SCM 实例没有控制台，用命名停止事件停止（无需管理员、无需强杀）：
+
+```powershell
+target\release\opc-da-server-sim.exe /Stop
+```
+
+- 事件名 `Local\opc-da-server-sim-stop-x86` / `-x64`，按**目标位数**区分：x86 的 `/Stop`
+  只停 32 位实例，x64 只停 64 位实例；同一会话内同位数**所有实例**共享一个事件，一次
+  `/Stop` 全部停止（含被 SCM 拉起的实例）。
+- 置位后 server 走与控制台信号相同的优雅路径：广播 `IOPCShutdown` → 撤销类对象 → 退出；
+  `/Stop` 最多等待 10 s 并输出结果（无实例时输出 `not running`，退出码 0）。
+- 只是停止进程，不取消注册：下一个 client 连接时 SCM 仍会重新拉起。不再需要自启请以管理员
+  执行 `/UnregServer`。
 
 ### tag 数量配置（`opc-da-server-sim.ini`）
 
@@ -117,7 +133,7 @@ target\release\logs\opc-da-server-sim.log.YYYY-MM-DD
   恒为默认 `DEBUG`）。
 - 日志文件 appender 初始化失败（exe 目录只读 / 磁盘满 / 权限不足）不 panic：调试构建打印告警，
   release 无控制台时静默降级，server 仍可启动。
-- `/RegServer`、`/UnregServer` 不初始化日志（不在 exe 目录创建 `logs/`）。
+- `/RegServer`、`/UnregServer`、`/Stop` 不初始化日志（不在 exe 目录创建 `logs/`）。
 - 排查 client 互操作问题：看 `AddItems` 行的 `item=` / `result=` 是否 `invalid`（item_id 不在
   命名空间），`BrowseOPCItemIDs` 的 `count=` 是否符合预期。
 
