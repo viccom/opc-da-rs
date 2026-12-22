@@ -44,6 +44,15 @@ static GROUP_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// `SubscriptionEntry::com_cookie` (and `ShutdownEntry::com_cookie`).
 static CLIENT_COOKIE_SEQ: AtomicU32 = AtomicU32::new(1);
 
+/// 订阅通道容量：`clamp(tag_count, 256, 65_536)`。
+///
+/// 一次 `OnDataChange` 会把该订阅的全部 tag 突发 `try_send` 进通道；固定 256 时，1000 tag
+/// 的订阅每秒都在消费者被 OS 唤醒之前丢掉数百个值（日志 "consumer channel full"）。容量
+/// 跟随订阅规模即可无损承接一整帧；上限防止 10 万级订阅预分配过大缓冲。
+fn subscription_channel_capacity(tag_count: usize) -> usize {
+    tag_count.clamp(256, 65_536)
+}
+
 /// Allocate the next client-side subscription cookie (0 is reserved/invalid).
 fn alloc_client_cookie() -> u32 {
     loop {
@@ -2217,7 +2226,7 @@ impl<C: ServerConnector + 'static> ComWorker<C> {
         let _enter = span.enter();
         let start = std::time::Instant::now();
 
-        let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(subscription_channel_capacity(tag_ids.len()));
         // P0-1 step E: separate error channel for subscription-level failures (e.g. rebuild
         // failed after a dead callback). `error_tx` stays in the entry; `errors` goes to client.
         let (error_tx, errors) = mpsc::channel(8);
@@ -4626,6 +4635,19 @@ pub(crate) mod tests {
 
         // ConfigurableMockServer inherits ConnectedServer::advise_shutdown default (NotImplemented).
         assert!(matches!(result, Err(OpcError::NotImplemented(_))));
+    }
+
+    /// 订阅通道容量：至少 256，按订阅 tag 数放大（一次 `OnDataChange` 突发推送全部 tag，
+    /// 容量小于 tag 数时消费任务来不及被唤醒就会丢值），上限 65 536。
+    #[test]
+    fn subscription_channel_capacity_scales_with_tags_and_is_clamped() {
+        assert_eq!(subscription_channel_capacity(0), 256);
+        assert_eq!(subscription_channel_capacity(1), 256);
+        assert_eq!(subscription_channel_capacity(256), 256);
+        assert_eq!(subscription_channel_capacity(1_000), 1_000);
+        assert_eq!(subscription_channel_capacity(8_001), 8_001);
+        assert_eq!(subscription_channel_capacity(65_536), 65_536);
+        assert_eq!(subscription_channel_capacity(100_000), 65_536);
     }
 
     /// 两个订阅即使拿到相同的 COM `Advise` cookie（不同 group 的 connection point

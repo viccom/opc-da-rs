@@ -32,7 +32,8 @@ use windows::core::implement;
 /// Implements `IOPCDataCallback`. On each `OnDataChange`/`OnReadComplete`, the parallel
 /// client-handle / value / quality / timestamp / error arrays are parsed into [`TagValue`]s
 /// and forwarded via [`mpsc::Sender::try_send`] (non-blocking, so a slow consumer cannot
-/// stall the COM worker thread).
+/// stall the COM worker thread). The channel is sized to the subscription's tag count
+/// (min 256, max 65 536) so one full `OnDataChange` frame fits without drops.
 #[allow(clippy::ref_as_ptr, clippy::inline_always)]
 #[implement(IOPCDataCallback)]
 pub struct DataCallbackSink {
