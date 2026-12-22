@@ -37,12 +37,23 @@ fn main() {
     i18n::init();
 
     // 进程级 tokio runtime 先于任何 OPC 调用就绪（opc-da-client 的 async API 依赖它）。
-    let _ = runtime::runtime();
+    if let Err(e) = runtime::try_init() {
+        tracing::error!(error = %e, "failed to build tokio runtime");
+        fatal_dialog(&format!(
+            "{}: {e}",
+            i18n::tr("无法创建后台运行时", "Failed to create background runtime")
+        ));
+        std::process::exit(1);
+    }
 
     let service = match opc::OpcService::new() {
         Ok(service) => std::sync::Arc::new(service),
         Err(e) => {
-            stderr_line(format_args!("opc-da-gpui: OPC COM worker init failed: {e}"));
+            tracing::error!(error = %e, "OPC COM worker init failed");
+            fatal_dialog(&format!(
+                "{}: {e}",
+                i18n::tr("OPC COM 初始化失败", "OPC COM init failed")
+            ));
             std::process::exit(1);
         }
     };
@@ -82,11 +93,18 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {}
 
-/// 写 stderr 且不 panic：release 构建是 GUI 子系统（无控制台），`eprintln!` 写失败会 panic。
+/// release 是 GUI 子系统（无控制台），启动失败必须用原生对话框告知用户。
 #[cfg(windows)]
-fn stderr_line(args: std::fmt::Arguments<'_>) {
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "{args}");
+fn fatal_dialog(message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+
+    let text = HSTRING::from(message);
+    let caption = HSTRING::from(i18n::tr("OPC DA 客户端", "OPC DA Client"));
+    // SAFETY: MessageBoxW only reads the NUL-terminated strings; no handles are retained.
+    unsafe {
+        MessageBoxW(None, &text, &caption, MB_OK | MB_ICONERROR);
+    }
 }
 
 /// 日志文件 `<exe 同目录>/logs/opc-da-gpui.log.YYYY-MM-DD`（每日滚动，保留最近 7 份）。

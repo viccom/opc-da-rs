@@ -17,7 +17,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use opc_da_client::{AuthCredentials, ServerDesc, ServerStatus};
+use opc_da_client::{AuthCredentials, OpcError, ServerDesc, ServerStatus};
 
 use crate::i18n::tr;
 use crate::opc::OpcService;
@@ -186,29 +186,55 @@ impl ConnectionPanel {
     /// Refresh：host / 凭据变了先重建 client（宿主会收到 Rebinding），再列服务器。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let (host, creds, sig) = self.inputs(cx);
+        let need_rebind = sig != self.bound_sig;
         self.busy = Busy::Refresh;
         self.error = None;
         cx.notify();
 
-        if sig != self.bound_sig {
-            // 先重建 client；失败时保留旧 client 与现有 UI 状态，相同输入可以再次重试。
-            if let Err(e) = self.service.rebind(&host, creds) {
-                self.busy = Busy::None;
-                self.error = Some(format!("{}: {e}", tr("设置主机失败", "set host failed")));
-                cx.notify();
-                return;
-            }
-            // 只有成功后才记录签名 / 清空旧连接并通知宿主。
-            self.bound_sig = sig;
-            self.servers.clear();
-            self.connected = None;
-            self.status = None;
-            cx.emit(PanelEvent::Rebinding);
-        }
-
         let service = Arc::clone(&self.service);
         let host_for_list = host.clone();
         cx.spawn(async move |this, cx| {
+            if need_rebind {
+                // 新 client 的构造与旧 client 的 Drop（可能 join COM worker 5 s）都放到
+                // blocking 线程，避免卡住 GPUI 的 UI 线程。
+                let service_for_rebind = Arc::clone(&service);
+                let host_for_rebind = host.clone();
+                let result = run_opc(async move {
+                    tokio::task::spawn_blocking(move || {
+                        service_for_rebind.rebind(&host_for_rebind, creds)
+                    })
+                    .await
+                    .map_err(|e| OpcError::Internal(format!("rebind task failed: {e}")))?
+                })
+                .await;
+                match result {
+                    Ok(_) => {
+                        let updated = this.update(cx, |this, cx| {
+                            // 只有成功后才记录签名 / 清空旧连接并通知宿主。
+                            this.bound_sig = sig;
+                            this.servers.clear();
+                            this.connected = None;
+                            this.status = None;
+                            cx.emit(PanelEvent::Rebinding);
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        this.update(cx, |this, cx| {
+                            this.busy = Busy::None;
+                            this.error =
+                                Some(format!("{}: {e}", tr("设置主机失败", "set host failed")));
+                            cx.notify();
+                        })
+                        .ok();
+                        return;
+                    }
+                }
+            }
+
             let result = run_opc(async move { service.list_servers(&host_for_list).await }).await;
             this.update(cx, |this, cx| {
                 this.busy = Busy::None;

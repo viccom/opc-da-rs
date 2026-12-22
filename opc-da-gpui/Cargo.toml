@@ -28,8 +28,8 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# 读取系统 UI 语言（GetUserDefaultUILanguage）做中英文切换。
-windows = { workspace = true, features = ["Win32_Globalization"] }
+# 读取系统 UI 语言（GetUserDefaultUILanguage）+ 启动失败时的原生错误对话框。
+windows = { workspace = true, features = ["Win32_Globalization", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 # 把 assets/icon.ico 编译进 exe（资源管理器 / 任务栏图标）。

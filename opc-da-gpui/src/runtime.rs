@@ -12,16 +12,25 @@ use opc_da_client::{OpcError, OpcResult};
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
-/// 进程级 tokio runtime（惰性创建；COM 调用大多阻塞在 worker 线程，2 个 worker 足够）。
-pub fn runtime() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("opc-tokio")
-            .build()
-            .expect("failed to build tokio runtime")
-    })
+/// 创建进程级 tokio runtime。启动阶段显式调用，失败由 `main` 报错退出（不 panic）。
+///
+/// # Errors
+/// 线程 / IO 资源不足导致 runtime 构建失败。
+pub fn try_init() -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("opc-tokio")
+        .build()?;
+    let _ = RUNTIME.set(runtime);
+    Ok(())
+}
+
+/// 进程级 tokio runtime（必须在 [`try_init`] 之后使用）。
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME
+        .get()
+        .expect("runtime::try_init() must be called before any OPC call")
 }
 
 /// 在 tokio 上执行一个 future，返回可在 GPUI 前台任务里 `.await` 的 `JoinHandle`。

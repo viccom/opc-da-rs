@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -28,14 +29,19 @@ use crate::group_editor::{EditorEvent, EditorState, GroupEditor};
 use crate::group_sidebar::{GroupSidebar, SidebarEvent, SidebarRow};
 use crate::groups::{Group, GroupId, GroupsModel, StreamHandle};
 use crate::i18n::tr;
-use crate::opc::{OpcService, StreamEvent, StreamRequest, StreamTicket, start_stream};
+use crate::opc::{
+    EVENT_CHANNEL_CAPACITY, OpcService, StreamEvent, StreamMetrics, StreamRequest, StreamTicket,
+    start_stream,
+};
 use crate::runtime::run_opc;
 use crate::tag_browser::{TagBrowser, TagBrowserEvent};
 use crate::tag_table::{TableChange, TagTableDelegate};
 use crate::write_dialog::open_write_dialog;
 
 /// 事件泵单次最多打包的事件数（避免一次 update 持有过多数据）。
-const EVENT_BATCH_LIMIT: usize = 4096;
+const EVENT_BATCH_LIMIT: usize = 65_536;
+/// 事件泵单帧最多连续拉取事件的时长，避免持续高流量下永不进入渲染。
+const EVENT_DRAIN_BUDGET: Duration = Duration::from_millis(16);
 
 /// 应用主视图。
 pub struct AppView {
@@ -45,7 +51,9 @@ pub struct AppView {
     /// 每组表格的 TableEvent 订阅（随组删除一起释放，避免长期运行后只增不减）。
     table_subs: HashMap<GroupId, Subscription>,
     tickets: HashMap<GroupId, StreamTicket>,
-    events_tx: mpsc::UnboundedSender<StreamEvent>,
+    events_tx: mpsc::Sender<StreamEvent>,
+    /// UI 通道丢包计数（多组共享，状态栏展示）。
+    metrics: Arc<StreamMetrics>,
     prog_id: Option<String>,
     /// 当前各组 tag 列表所属的 DA Server ProgID。连接不同 server 时据此清空旧 tag / 数据；
     /// 断开后重连同一 server 则保留 tag 配置。
@@ -57,13 +65,19 @@ pub struct AppView {
     /// 最近一次写值结果（状态栏展示）。
     write_result: Option<String>,
     _pump: Task<()>,
+    /// 核心子视图订阅（仅作保活，不直接读取）。
+    #[allow(dead_code)]
     subscriptions: Vec<Subscription>,
+    /// 当前 Add Tags 对话框的订阅（仅作保活；下一次打开时替换释放）。
+    #[allow(dead_code)]
+    tag_browser_sub: Option<Subscription>,
 }
 
 impl AppView {
     /// 组装全部子视图并启动订阅事件泵。
     pub fn new(service: Arc<OpcService>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<StreamEvent>();
+        // 有界通道：UI 跟不上时由生产端丢 Data 并计数，内存不会无限增长。
+        let (events_tx, events_rx) = mpsc::channel::<StreamEvent>(EVENT_CHANNEL_CAPACITY);
         let connection = cx.new(|cx| ConnectionPanel::new(Arc::clone(&service), window, cx));
         let sidebar = cx.new(|_| GroupSidebar::new());
         let editor = cx.new(|cx| GroupEditor::new(window, cx));
@@ -96,14 +110,17 @@ impl AppView {
             }),
         ];
 
-        // 事件泵：tokio 侧 runner → UnboundedReceiver → 按组批量写表。
+        // 事件泵：tokio 侧 runner → 有界 Receiver → 按组批量写表。
         let pump = cx.spawn(async move |this, cx| {
             let mut rx = events_rx;
             while let Some(event) = rx.recv().await {
                 let mut batch = vec![event];
+                // 拉取到时间预算或批量上限为止：100k tag 的一整帧尽量一次提交，
+                // 避免每个 4096 小批都触发一次全表重排。
+                let deadline = Instant::now() + EVENT_DRAIN_BUDGET;
                 while let Ok(next) = rx.try_recv() {
                     batch.push(next);
-                    if batch.len() >= EVENT_BATCH_LIMIT {
+                    if batch.len() >= EVENT_BATCH_LIMIT || Instant::now() >= deadline {
                         break;
                     }
                 }
@@ -123,6 +140,7 @@ impl AppView {
             table_subs: HashMap::new(),
             tickets: HashMap::new(),
             events_tx,
+            metrics: Arc::new(StreamMetrics::default()),
             prog_id: None,
             tags_server: None,
             connection,
@@ -132,6 +150,7 @@ impl AppView {
             write_result: None,
             _pump: pump,
             subscriptions,
+            tag_browser_sub: None,
         }
     }
 
@@ -381,7 +400,8 @@ impl AppView {
             let TagBrowserEvent::Add(tags) = event;
             this.add_tags_to_active(tags.clone(), cx);
         });
-        self.subscriptions.push(sub);
+        // 只保留最新对话框的订阅：避免每次打开对话框都往 Vec 里留下一条永不释放的句柄。
+        self.tag_browser_sub = Some(sub);
         let browser_for_dialog = browser.clone();
         window.open_dialog(cx, move |dialog, _window, _cx| {
             dialog
@@ -481,6 +501,7 @@ impl AppView {
 
         let service = Arc::clone(&self.service);
         let tx = self.events_tx.clone();
+        let metrics = Arc::clone(&self.metrics);
         cx.spawn(async move |this, cx| {
             let request = StreamRequest {
                 group: id,
@@ -489,6 +510,7 @@ impl AppView {
                 prog_id,
                 tag_ids: tags,
                 rate_ms: rate,
+                metrics,
             };
             let result = run_opc(async move { start_stream(service, request, tx).await }).await;
             this.update(cx, |this, cx| {
@@ -568,6 +590,8 @@ impl AppView {
     /// 事件泵回调：按组批量写表 + 状态变化。只接受仍属于当前这次启动的事件。
     fn apply_stream_events(&mut self, events: Vec<StreamEvent>, cx: &mut Context<Self>) {
         let mut values_by_group: HashMap<GroupId, Vec<TagValue>> = HashMap::new();
+        // 纯 Data 批次不改变侧栏 / 编辑条快照，跳过每批的字符串克隆。
+        let mut state_changed = false;
         for event in events {
             if !self.groups.is_stream_current(event.group(), event.epoch()) {
                 continue;
@@ -578,18 +602,24 @@ impl AppView {
                 }
                 StreamEvent::Fusion { group, status, .. } => {
                     self.groups.set_fusion_status(group, Some(status.label()));
+                    state_changed = true;
                 }
                 StreamEvent::Error { group, message, .. } => {
                     tracing::warn!(group, message = %message, "subscription error");
                     self.groups.set_error(group, Some(message));
+                    state_changed = true;
                 }
                 StreamEvent::Ended { group, .. } => {
                     self.tickets.remove(&group);
                     self.groups.mark_stopped(group);
-                    self.groups.set_error(
-                        group,
-                        Some(tr("服务器已结束数据流", "stream ended by server").to_string()),
-                    );
+                    // runner panic / 订阅错误已经给出更具体的原因时不要用通用文案覆盖。
+                    if self.groups.get(group).is_none_or(|g| g.error.is_none()) {
+                        self.groups.set_error(
+                            group,
+                            Some(tr("服务器已结束数据流", "stream ended by server").to_string()),
+                        );
+                    }
+                    state_changed = true;
                 }
             }
         }
@@ -604,8 +634,10 @@ impl AppView {
                 });
             }
         }
-        self.push_sidebar(cx);
-        self.push_editor(cx);
+        if state_changed {
+            self.push_sidebar(cx);
+            self.push_editor(cx);
+        }
         cx.notify();
     }
 
@@ -663,6 +695,7 @@ impl AppView {
             .unwrap_or_else(|| tr("未连接", "not connected").to_string());
         let write = self.write_result.clone();
         let error = self.groups.active().and_then(|g| g.error.clone());
+        let dropped = self.metrics.dropped();
         h_flex()
             .w_full()
             .h(px(28.))
@@ -690,6 +723,14 @@ impl AppView {
                     .child(div().text_color(muted).child(connection)),
             )
             .child(div().flex_1().min_w_0())
+            .when(dropped > 0, |this| {
+                // UI 消费不过来时生产端丢掉的 Data 数（内存有界，用值新鲜度换稳定）。
+                this.child(
+                    div()
+                        .text_color(muted)
+                        .child(format!("{} {dropped}", tr("丢弃", "dropped"))),
+                )
+            })
             .when_some(error, |this, error| {
                 this.child(div().text_color(cx.theme().danger).child(error))
             })

@@ -4,24 +4,63 @@
 //!   切 host / 凭据 = 整体重建），封装列服务器 / 浏览 / 读写 / 状态查询。所有方法都是 `async`，
 //!   需经 [`crate::runtime::run_opc`] 放到 tokio 上执行。
 //! - [`start_subscription`] / [`start_fusion`]：在 tokio 上启动数据流，把 `TagValue` / 状态经
-//!   `UnboundedSender<StreamEvent>` 推给 UI；返回 [`StreamTicket`]，Drop 即停止并退订。
+//!   有界 `Sender<StreamEvent>` 推给 UI；返回 [`StreamTicket`]，Drop 即停止并退订。
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use opc_da_client::{
     AuthCredentials, BrowseChildren, ComConnector, FusionEvent, FusionReader, FusionReaderOptions,
     OpcDaClient, OpcProvider, OpcResult, OpcValue, ServerDesc, ServerStatus, TagValue, WriteResult,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::oneshot;
 
 use crate::groups::{GroupId, Mode};
 use crate::runtime::spawn_opc;
 
 /// 退订 / 兜底 COM 调用不可取消，给个上限避免 runner 任务永久挂住。
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// UI 事件通道容量，同时是积压内存的硬上限：满时丢弃 `Data`（不阻塞数据流）。
+pub const EVENT_CHANNEL_CAPACITY: usize = 65_536;
+
+/// 数据流计数：UI 通道满时丢弃的 `Data` 事件数（状态栏展示）。
+#[derive(Debug, Default)]
+pub struct StreamMetrics {
+    dropped: AtomicU64,
+}
+
+impl StreamMetrics {
+    /// 累计丢弃的数据事件数。
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn record_drop(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// 发送 `Data`：通道满时丢弃并计数，绝不阻塞 COM / runner；`false` 表示 UI 已关闭。
+fn send_data(tx: &mpsc::Sender<StreamEvent>, metrics: &StreamMetrics, event: StreamEvent) -> bool {
+    match tx.try_send(event) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            metrics.record_drop();
+            true
+        }
+        Err(TrySendError::Closed(_)) => false,
+    }
+}
+
+/// 发送控制事件（错误 / 融合状态 / 结束）：必须送达，允许等待 UI 消费。
+async fn send_critical(tx: &mpsc::Sender<StreamEvent>, event: StreamEvent) -> bool {
+    tx.send(event).await.is_ok()
+}
 
 /// fusion 句柄 id（`FusionReader` 没有 server cookie，这里合成一个用于展示）。
 static FUSION_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -164,18 +203,6 @@ impl OpcService {
         self.lock().client.clone()
     }
 
-    /// 当前绑定的 host。
-    #[must_use]
-    pub fn host(&self) -> String {
-        self.lock().host.clone()
-    }
-
-    /// 当前绑定的凭据快照（`None` = 当前登录用户）。
-    #[must_use]
-    pub fn credentials(&self) -> Option<AuthCredentials> {
-        self.lock().creds.clone()
-    }
-
     /// 切换 host / 凭据：相同则 no-op 返回 `false`；否则先建新 client（失败则旧 client 原样保留），
     /// 再原子替换。旧订阅的停止由调用方（UI）在调用前完成。
     ///
@@ -201,12 +228,21 @@ impl OpcService {
             None => OpcDaClient::new(ComConnector::new(host)),
         }?);
         let mut inner = self.lock();
-        inner.client = client;
+        // 旧 client 在锁外释放：其 Drop 会 join COM worker（上限 5 s），不能占着锁做。
+        let old = std::mem::replace(&mut inner.client, client);
         inner.creds = creds;
         inner.host = host.to_string();
         drop(inner);
+        drop(old);
         tracing::info!(host, "OPC client rebound to host");
         Ok(true)
+    }
+
+    /// 原子读取 host + 凭据（避免两次加锁之间被 rebind 插队，拿到不一致组合）。
+    #[must_use]
+    pub fn snapshot(&self) -> (String, Option<AuthCredentials>) {
+        let inner = self.lock();
+        (inner.host.clone(), inner.creds.clone())
     }
 
     /// 枚举 `host` 上的 OPC DA server（ProgID + CLSID + 用户类型）。
@@ -248,7 +284,7 @@ impl OpcService {
 pub async fn start_subscription(
     service: Arc<OpcService>,
     req: StreamRequest,
-    tx: mpsc::UnboundedSender<StreamEvent>,
+    tx: mpsc::Sender<StreamEvent>,
 ) -> OpcResult<(u32, StreamTicket)> {
     let StreamRequest {
         group,
@@ -256,14 +292,17 @@ pub async fn start_subscription(
         prog_id,
         tag_ids,
         rate_ms,
+        metrics,
         ..
     } = req;
     let client = service.client();
     let handle = client.subscribe(&prog_id, tag_ids, rate_ms).await?;
     let cookie = handle.cookie;
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let watch_tx = tx.clone();
+    let watch_client = Arc::clone(&client);
 
-    spawn_opc(async move {
+    let runner = spawn_opc(async move {
         let opc_da_client::SubscriptionHandle {
             cookie,
             mut rx,
@@ -276,13 +315,24 @@ pub async fn start_subscription(
             tokio::select! {
                 maybe = rx.recv() => match maybe {
                     Some(value) => {
-                        let _ = tx.send(StreamEvent::Data { group, epoch, value });
+                        if !send_data(
+                            &tx,
+                            &metrics,
+                            StreamEvent::Data { group, epoch, value },
+                        ) {
+                            break false;
+                        }
                     },
                     None => break true,
                 },
                 maybe = errors.recv(), if errors_open => match maybe {
                     Some(err) => {
-                        let _ = tx.send(StreamEvent::Error { group, epoch, message: err.to_string() });
+                        if !send_critical(
+                            &tx,
+                            StreamEvent::Error { group, epoch, message: err.to_string() },
+                        ).await {
+                            break false;
+                        }
                     },
                     None => errors_open = false,
                 },
@@ -298,7 +348,29 @@ pub async fn start_subscription(
             tracing::warn!(cookie, "unsubscribe timed out after stream end");
         }
         if server_closed {
-            let _ = tx.send(StreamEvent::Ended { group, epoch });
+            let _ = send_critical(&tx, StreamEvent::Ended { group, epoch }).await;
+        }
+    });
+
+    // 监控 runner：任务 panic 时 UI 仍停在“接收中”，必须上报错误并补做退订。
+    spawn_opc(async move {
+        if let Err(e) = runner.await {
+            tracing::error!(group, error = %e, "subscription runner panicked");
+            let message = format!("subscription task failed: {e}");
+            if send_critical(
+                &watch_tx,
+                StreamEvent::Error {
+                    group,
+                    epoch,
+                    message,
+                },
+            )
+            .await
+            {
+                let _ = send_critical(&watch_tx, StreamEvent::Ended { group, epoch }).await;
+            }
+            let teardown = watch_client.unsubscribe(cookie);
+            let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, teardown).await;
         }
     });
 
@@ -319,14 +391,15 @@ pub async fn start_subscription(
 pub fn start_fusion(
     service: &OpcService,
     req: &StreamRequest,
-    tx: mpsc::UnboundedSender<StreamEvent>,
+    tx: mpsc::Sender<StreamEvent>,
 ) -> OpcResult<(u32, StreamTicket)> {
     let group = req.group;
     let epoch = req.epoch;
     let rate_ms = req.rate_ms;
     let tag_ids = req.tag_ids.clone();
-    let host = service.host();
-    let creds = service.credentials();
+    let metrics = Arc::clone(&req.metrics);
+    // host 与凭据必须来自同一次持锁快照，否则两次加锁之间 rebind 会拼出不存在的组合。
+    let (host, creds) = service.snapshot();
     let (reader, mut rx) = FusionReader::start(
         &host,
         creds,
@@ -340,24 +413,41 @@ pub fn start_fusion(
     )?;
     let id = FUSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let watch_tx = tx.clone();
 
-    spawn_opc(async move {
+    let runner = spawn_opc(async move {
         // 持有 reader：Drop 即取消其后台 task 并优雅退订（循环结束后显式 drop）。
         loop {
             tokio::select! {
                 maybe = rx.recv() => match maybe {
                     Some(FusionEvent::Data(value)) => {
-                        let _ = tx.send(StreamEvent::Data { group, epoch, value });
+                        if !send_data(
+                            &tx,
+                            &metrics,
+                            StreamEvent::Data { group, epoch, value },
+                        ) {
+                            break;
+                        }
                     },
                     Some(FusionEvent::Subscribed) => {
-                        let _ = tx.send(StreamEvent::Fusion { group, epoch, status: FusionStatus::Subscribed });
+                        if !send_critical(
+                            &tx,
+                            StreamEvent::Fusion { group, epoch, status: FusionStatus::Subscribed },
+                        ).await {
+                            break;
+                        }
                     },
                     Some(FusionEvent::Fallback(err)) => {
-                        let _ = tx.send(StreamEvent::Fusion {
-                            group,
-                            epoch,
-                            status: FusionStatus::Fallback(err.to_string()),
-                        });
+                        if !send_critical(
+                            &tx,
+                            StreamEvent::Fusion {
+                                group,
+                                epoch,
+                                status: FusionStatus::Fallback(err.to_string()),
+                            },
+                        ).await {
+                            break;
+                        }
                     },
                     None => break,
                 },
@@ -365,7 +455,26 @@ pub fn start_fusion(
             }
         }
         drop(reader);
-        let _ = tx.send(StreamEvent::Ended { group, epoch });
+        let _ = send_critical(&tx, StreamEvent::Ended { group, epoch }).await;
+    });
+
+    spawn_opc(async move {
+        if let Err(e) = runner.await {
+            tracing::error!(group, error = %e, "fusion runner panicked");
+            let message = format!("fusion task failed: {e}");
+            if send_critical(
+                &watch_tx,
+                StreamEvent::Error {
+                    group,
+                    epoch,
+                    message,
+                },
+            )
+            .await
+            {
+                let _ = send_critical(&watch_tx, StreamEvent::Ended { group, epoch }).await;
+            }
+        }
     });
 
     Ok((
@@ -391,16 +500,56 @@ pub struct StreamRequest {
     pub tag_ids: Vec<String>,
     /// 刷新率（毫秒）。
     pub rate_ms: u32,
+    /// UI 通道丢包计数（多组共享）。
+    pub metrics: Arc<StreamMetrics>,
 }
 
 /// 按模式启动数据流。
 pub async fn start_stream(
     service: Arc<OpcService>,
     req: StreamRequest,
-    tx: mpsc::UnboundedSender<StreamEvent>,
+    tx: mpsc::Sender<StreamEvent>,
 ) -> OpcResult<(u32, StreamTicket)> {
     match req.mode {
         Mode::Subscription => start_subscription(service, req, tx).await,
         Mode::Fusion => start_fusion(&service, &req, tx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data_event(group: GroupId) -> StreamEvent {
+        StreamEvent::Data {
+            group,
+            epoch: 1,
+            value: TagValue {
+                tag_id: "t".to_string(),
+                value: "1".to_string(),
+                data_type: "Int".to_string(),
+                quality: "Good".to_string(),
+                timestamp: "2026/12/22 10:00:00.000".to_string(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn data_events_drop_and_count_when_channel_is_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let metrics = StreamMetrics::default();
+
+        // 第一条入队；第二条通道已满 → 丢弃并计数，但不阻塞、不返回失败。
+        assert!(send_data(&tx, &metrics, data_event(1)));
+        assert!(send_data(&tx, &metrics, data_event(1)));
+        assert_eq!(metrics.dropped(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(StreamEvent::Data { group: 1, .. })
+        ));
+
+        // UI 关闭后返回 false，runner 应据此退出。
+        drop(rx);
+        assert!(!send_data(&tx, &metrics, data_event(1)));
     }
 }

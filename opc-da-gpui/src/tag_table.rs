@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, SelectionKey, h_flex};
@@ -80,6 +81,11 @@ pub struct SortState {
 /// 列数固定 5：Tag ID | Data Type | Value | Timestamp | Quality。
 const COLUMN_COUNT: usize = 5;
 
+/// 按可变列（Value / Timestamp）排序时，两次全表重排的最小间隔。
+///
+/// 大组（10 万 tag）每批数据都重排会占满 UI 线程；500 ms 的显示延迟对实时监控可接受。
+const MUTABLE_SORT_INTERVAL: Duration = Duration::from_millis(500);
+
 /// [`TagTableDelegate::apply_updates`] 之后表格需要做什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableChange {
@@ -107,6 +113,10 @@ pub struct TagTableDelegate {
     next_key: u64,
     /// 与 `visible` 平行的稳定键，供 `TableDelegate::row_key` O(1) 读取。
     visible_keys: Vec<SelectionKey>,
+    /// 上次重建可见行的时刻（可变列排序节流用）。
+    last_rebuild: Instant,
+    /// 可变列排序的节流间隔（测试可调为 0）。
+    sort_interval: Duration,
 }
 
 impl TagTableDelegate {
@@ -124,6 +134,13 @@ impl TagTableDelegate {
             tag_keys: HashMap::new(),
             next_key: 0,
             visible_keys: Vec::new(),
+            last_rebuild: Instant::now(),
+            // 单测要验证“立即重排”的旧行为；生产环境才节流。
+            sort_interval: if cfg!(test) {
+                Duration::ZERO
+            } else {
+                MUTABLE_SORT_INTERVAL
+            },
         };
         this.rebuild_visible();
         this
@@ -215,9 +232,17 @@ impl TagTableDelegate {
             }
             self.rows.insert(value.tag_id.clone(), value);
         }
-        if membership_changed || self.sort.is_some_and(|s| s.key.is_mutable()) {
+        if membership_changed {
             self.rebuild_visible();
             TableChange::Rows
+        } else if self.sort.is_some_and(|s| s.key.is_mutable()) {
+            // 可变列排序：最多每 500 ms 重排一次；中间批次只更新单元格值（顺序短暂滞后）。
+            if self.last_rebuild.elapsed() >= self.sort_interval {
+                self.rebuild_visible();
+                TableChange::Rows
+            } else {
+                TableChange::Values
+            }
         } else {
             TableChange::Values
         }
@@ -250,6 +275,13 @@ impl TagTableDelegate {
         }
         self.visible_keys = keys;
         self.visible = ids;
+        self.last_rebuild = Instant::now();
+    }
+
+    /// 测试专用：调整可变列排序节流间隔。
+    #[cfg(test)]
+    pub fn set_sort_interval(&mut self, interval: Duration) {
+        self.sort_interval = interval;
     }
 
     /// 按列比较两行：可变列数值优先，其余按字符串；同值时按 tag id 稳定排序，避免抖动。
@@ -493,6 +525,28 @@ mod tests {
         }));
         assert_eq!(d.row_tag_id(0), Some("b"));
         assert_eq!(d.row_tag_id(1), Some("c"));
+    }
+
+    #[test]
+    fn mutable_sort_is_throttled_while_values_keep_updating() {
+        let mut d = TagTableDelegate::new(vec![]);
+        d.apply_updates([value("a", "10"), value("b", "9")]);
+        d.set_sort(Some(SortState {
+            key: SortKey::Value,
+            descending: false,
+        }));
+        assert_eq!(d.row_tag_id(0), Some("b"));
+
+        // 1 小时内不再重排：返回 Values、顺序保持，但单元格值已更新。
+        d.set_sort_interval(Duration::from_secs(3600));
+        assert_eq!(d.apply_updates([value("a", "1")]), TableChange::Values);
+        assert_eq!(d.row_tag_id(0), Some("b"));
+        assert_eq!(d.row_value(1).map(|v| v.value.as_str()), Some("1"));
+
+        // 间隔归零后下一批立即重排。
+        d.set_sort_interval(Duration::ZERO);
+        assert_eq!(d.apply_updates([value("a", "1")]), TableChange::Rows);
+        assert_eq!(d.row_tag_id(0), Some("a"));
     }
 
     #[test]
