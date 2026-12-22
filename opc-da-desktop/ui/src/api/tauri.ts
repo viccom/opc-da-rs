@@ -119,18 +119,21 @@ export async function writeTagValue(
   });
 }
 
+/** Batched subscription event (backend coalesces updates every ~16 ms). */
+export type SubscriptionEventDto = { kind: "Batch"; values: TagUpdate[] };
+
 /**
- * Open a subscription channel. The `Channel<TagUpdate>` will receive
- * one message per `OnDataChange` callback from the OPC server.
+ * Open a subscription channel. The backend sends `{ kind: "Batch", values }`
+ * messages containing coalesced `TagUpdate` arrays.
  */
-export function subscribeTagsChannel(): Channel<TagUpdate> {
-  return new Channel<TagUpdate>();
+export function subscribeTagsChannel(): Channel<SubscriptionEventDto> {
+  return new Channel<SubscriptionEventDto>();
 }
 
 export async function subscribeTags(
   tagIds: string[],
   updateRateMs: number,
-  channel: Channel<TagUpdate>,
+  channel: Channel<SubscriptionEventDto>,
 ): Promise<SubscriptionCreated> {
   return invoke<SubscriptionCreated>("subscribe_tags", {
     tagIds,
@@ -150,7 +153,7 @@ export async function unsubscribeTags(cookie: number): Promise<void> {
  * `Data` 复用 `TagUpdate` 字段（渲染逻辑与普通订阅一致）。
  */
 export type FusionEventDto =
-  | ({ kind: "Data" } & TagUpdate)
+  | { kind: "Batch"; values: TagUpdate[] }
   | { kind: "Subscribed" }
   | { kind: "Fallback"; message: string };
 

@@ -73,12 +73,14 @@ pub struct GroupState {
 /// and version information.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerStatus {
-    /// Time when the server was started.
-    pub start_time: std::time::SystemTime,
-    /// Current time according to the server.
-    pub current_time: std::time::SystemTime,
-    /// Time of the last data update.
-    pub last_update_time: std::time::SystemTime,
+    /// Time when the server was started (`None` when the server reports a zero
+    /// or pre-1970 FILETIME).
+    pub start_time: Option<std::time::SystemTime>,
+    /// Current time according to the server (`None` for an unset/invalid FILETIME).
+    pub current_time: Option<std::time::SystemTime>,
+    /// Time of the last data update (`None` for an unset/invalid FILETIME,
+    /// e.g. Kepware leaves it unset until the first update).
+    pub last_update_time: Option<std::time::SystemTime>,
     /// The current operational state of the server.
     pub server_state: ServerState,
     /// Number of groups currently managed by the server.
@@ -100,9 +102,9 @@ impl TryFromNative<crate::bindings::da::tagOPCSERVERSTATUS> for ServerStatus {
         native: &crate::bindings::da::tagOPCSERVERSTATUS,
     ) -> windows::core::Result<Self> {
         Ok(Self {
-            start_time: try_from_native!(&native.ftStartTime),
-            current_time: try_from_native!(&native.ftCurrentTime),
-            last_update_time: try_from_native!(&native.ftLastUpdateTime),
+            start_time: server_time_opt(&native.ftStartTime),
+            current_time: server_time_opt(&native.ftCurrentTime),
+            last_update_time: server_time_opt(&native.ftLastUpdateTime),
             server_state: try_from_native!(&native.dwServerState),
             group_count: native.dwGroupCount,
             band_width: native.dwBandWidth,
@@ -112,6 +114,18 @@ impl TryFromNative<crate::bindings::da::tagOPCSERVERSTATUS> for ServerStatus {
             vendor_info: try_from_native!(&native.szVendorInfo),
         })
     }
+}
+
+/// Convert an optional OPC FILETIME.
+///
+/// Zero (1601-01-01) and pre-UNIX_EPOCH values are reported by some servers
+/// (Kepware leaves `ftLastUpdateTime` unset). Returning `None` keeps
+/// `GetStatus` usable instead of failing the whole call.
+fn server_time_opt(ft: &windows::Win32::Foundation::FILETIME) -> Option<std::time::SystemTime> {
+    if ft.dwHighDateTime == 0 && ft.dwLowDateTime == 0 {
+        return None;
+    }
+    std::time::SystemTime::try_from_native(ft).ok()
 }
 
 /// Definition required to add a new item to an OPC group.
@@ -947,6 +961,27 @@ mod tests {
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
         }
+    }
+
+    /// Kepware 等服务器会把 `ftLastUpdateTime` 置 0（1601-01-01），旧实现让
+    /// 整个 `GetStatus` 失败；现在这类时间映射为 `None`，UI 显示 N/A。
+    #[test]
+    fn server_status_time_accepts_zero_and_rejects_pre_epoch() {
+        use windows::Win32::Foundation::FILETIME;
+
+        assert_eq!(server_time_opt(&FILETIME::default()), None);
+        assert_eq!(
+            server_time_opt(&FILETIME {
+                dwLowDateTime: 1,
+                dwHighDateTime: 0,
+            }),
+            None,
+            "pre-1970 FILETIME must become None, not an error"
+        );
+
+        let valid = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let ft = valid.try_to_native().expect("SystemTime -> FILETIME");
+        assert_eq!(server_time_opt(&ft), Some(valid));
     }
 
     /// P1.1 回归：`AuthIdentityBridge.native` 的指针在 Bridge move 后仍有效

@@ -7,7 +7,7 @@
 //! - [`read`]     — synchronous read of current values
 //! - [`write`]    — single / batch / VQT writes
 //! - [`subscription`] — create / remove subscription groups (function 4) and
-//!   wire a Tauri `Channel<TagUpdate>` to the live stream (function 5 real-time
+//!   wire a Tauri `Channel<SubscriptionEventDto>` to the live stream (function 5 real-time
 //!   table)
 
 pub mod browse;

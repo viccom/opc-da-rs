@@ -117,10 +117,11 @@ pub struct ServerStatusDto {
 impl From<ServerStatus> for ServerStatusDto {
     #[allow(clippy::cast_possible_wrap)] // OPC band_width: u32 的 -1（无限）按约定 wrap 成 i32
     fn from(s: ServerStatus) -> Self {
-        let fmt = |t: std::time::SystemTime| {
-            chrono::DateTime::<chrono::Local>::from(t)
+        let fmt = |t: Option<std::time::SystemTime>| match t {
+            Some(t) => chrono::DateTime::<chrono::Local>::from(t)
                 .format("%Y/%m/%d %H:%M:%S")
-                .to_string()
+                .to_string(),
+            None => "N/A".to_string(),
         };
         Self {
             server_state: format!("{:?}", s.server_state),

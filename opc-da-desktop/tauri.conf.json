@@ -11,9 +11,9 @@
       {
         "title": "OPC DA Desktop",
         "width": 1280,
-        "height": 800,
-        "minWidth": 1024,
-        "minHeight": 640,
+        "height": 820,
+        "minWidth": 960,
+        "minHeight": 600,
         "resizable": true,
         "fullscreen": false
       }

@@ -57,10 +57,11 @@ pub struct ServerStatusDto {
 impl From<ServerStatus> for ServerStatusDto {
     #[allow(clippy::cast_possible_wrap)] // OPC band_width 的 u32 "-1"（无限）按约定 wrap 成 i32
     fn from(s: ServerStatus) -> Self {
-        let fmt = |t: std::time::SystemTime| {
-            chrono::DateTime::<chrono::Local>::from(t)
+        let fmt = |t: Option<std::time::SystemTime>| match t {
+            Some(t) => chrono::DateTime::<chrono::Local>::from(t)
                 .format("%Y/%m/%d %H:%M:%S")
-                .to_string()
+                .to_string(),
+            None => "N/A".to_string(),
         };
         Self {
             server_state: format!("{:?}", s.server_state),
@@ -97,21 +98,13 @@ pub struct ConnectionPanel {
     servers: Vec<ServerDesc>,
     connected: Option<ServerDesc>,
     status: Option<ServerStatusDto>,
+    /// 最近一次“刷新状态”请求的错误（与服务器/凭据错误分开显示）。
+    status_error: Option<String>,
     busy: Busy,
     error: Option<String>,
 }
 
 impl EventEmitter<PanelEvent> for ConnectionPanel {}
-
-/// 字段名（小号弱化）+ 输入框。
-fn field(label: &'static str, input: Input, muted: gpui_kit::Hsla) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .min_w_0()
-        .flex_1()
-        .child(div().text_xs().text_color(muted).child(label))
-        .child(input)
-}
 
 /// 空 host 回退为 localhost（与 `OpcService::rebind` 的行为一致）。
 fn effective_host(host: &str) -> String {
@@ -149,6 +142,7 @@ impl ConnectionPanel {
             servers: Vec::new(),
             connected: None,
             status: None,
+            status_error: None,
             busy: Busy::None,
             error: None,
         };
@@ -189,6 +183,7 @@ impl ConnectionPanel {
         let need_rebind = sig != self.bound_sig;
         self.busy = Busy::Refresh;
         self.error = None;
+        self.status_error = None;
         cx.notify();
 
         let service = Arc::clone(&self.service);
@@ -215,6 +210,7 @@ impl ConnectionPanel {
                             this.servers.clear();
                             this.connected = None;
                             this.status = None;
+                            this.status_error = None;
                             cx.emit(PanelEvent::Rebinding);
                             cx.notify();
                         });
@@ -264,6 +260,7 @@ impl ConnectionPanel {
         tracing::info!(prog_id = %server.prog_id, "server selected");
         self.connected = Some(server.clone());
         self.status = None;
+        self.status_error = None;
         self.error = None;
         cx.emit(PanelEvent::Connected(server));
         cx.notify();
@@ -274,6 +271,7 @@ impl ConnectionPanel {
             return;
         }
         self.status = None;
+        self.status_error = None;
         cx.emit(PanelEvent::Disconnected);
         cx.notify();
     }
@@ -283,6 +281,7 @@ impl ConnectionPanel {
             return;
         };
         self.busy = Busy::Status;
+        self.status_error = None;
         cx.notify();
         let service = Arc::clone(&self.service);
         cx.spawn(async move |this, cx| {
@@ -292,7 +291,7 @@ impl ConnectionPanel {
                 match result {
                     Ok(status) => this.status = Some(ServerStatusDto::from(status)),
                     Err(e) => {
-                        this.error =
+                        this.status_error =
                             Some(format!("{}: {e}", tr("获取状态失败", "get status failed")));
                     }
                 }
@@ -323,8 +322,24 @@ impl ConnectionPanel {
         let disabled = busy;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let field_row = |label: &'static str, input: Input| {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(56.))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(input.flex_1().min_w_0())
+        };
         v_flex()
-            .flex_1()
+            .flex_basis(px(0.))
+            .flex_grow(1.2)
             .min_w_0()
             .h_full()
             .gap_2()
@@ -358,51 +373,44 @@ impl ConnectionPanel {
                     ),
             )
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
                     .min_h_0()
                     .gap_2()
-                    .overflow_y_scrollbar()
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_end()
-                            .child(field(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .gap(px(6.))
+                            .overflow_y_scrollbar()
+                            .child(field_row(
                                 tr("主机", "Host"),
                                 Input::new(&self.host).small().disabled(disabled),
-                                muted,
                             ))
-                            .child(field(
+                            .child(field_row(
                                 tr("域", "Domain"),
                                 Input::new(&self.domain).small().disabled(disabled),
-                                muted,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_end()
-                            .child(field(
+                            ))
+                            .child(field_row(
                                 tr("用户", "User"),
                                 Input::new(&self.user).small().disabled(disabled),
-                                muted,
                             ))
-                            .child(field(
+                            .child(field_row(
                                 tr("密码", "Password"),
                                 Input::new(&self.password).small().disabled(disabled),
-                                muted,
-                            )),
+                            ))
+                            .when_some(self.error.clone(), |this, error| {
+                                this.child(
+                                    div().text_sm().text_color(cx.theme().danger).child(error),
+                                )
+                            }),
                     )
-                    .when_some(self.error.clone(), |this, error| {
-                        this.child(div().text_sm().text_color(cx.theme().danger).child(error))
-                    })
                     .child(self.render_server_list(cx, disabled, muted)),
             )
     }
 
-    /// 服务器列表（左卡下半部分）。
+    /// 服务器列表（左卡右侧，铺满卡片高度并独立滚动）。
     fn render_server_list(
         &self,
         cx: &Context<Self>,
@@ -412,21 +420,26 @@ impl ConnectionPanel {
         let border = cx.theme().border;
         let hover = cx.theme().list_hover;
         let selected_bg = cx.theme().list_active;
+        let accent = cx.theme().primary;
         v_flex()
-            .w_full()
+            .flex_1()
+            .max_w(px(220.))
+            .min_w_0()
+            .min_h_0()
             .gap_1()
             .p_1()
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(border)
+            .overflow_y_scrollbar()
             .when(self.servers.is_empty(), |this| {
-                this.child(
-                    div()
-                        .p_2()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(tr("（无服务器）", "(no servers)")),
-                )
+                this.child(div().p_2().text_sm().text_color(muted).child(
+                    if self.busy == Busy::Refresh {
+                        tr("加载中…", "Loading…")
+                    } else {
+                        tr("（无服务器）", "(no servers)")
+                    },
+                ))
             })
             .children(self.servers.iter().enumerate().map(|(ix, server)| {
                 let label = server.prog_id.clone();
@@ -436,12 +449,16 @@ impl ConnectionPanel {
                 div()
                     .id(("server", u64::try_from(ix).unwrap_or(u64::MAX)))
                     .w_full()
+                    .h(px(26.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
                     .px_2()
-                    .py_1()
                     .rounded(cx.theme().radius)
                     .text_sm()
+                    .truncate()
                     .cursor_pointer()
-                    .when(selected, |this| this.bg(selected_bg))
+                    .when(selected, |this| this.bg(selected_bg).text_color(accent))
                     .hover(move |style| style.bg(item_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !disabled {
@@ -456,8 +473,6 @@ impl ConnectionPanel {
     fn render_connection(&self, cx: &Context<Self>, busy: bool) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let success = cx.theme().success;
-        let server = self.connected.as_ref();
         v_flex()
             .flex_1()
             .min_w_0()
@@ -468,28 +483,11 @@ impl ConnectionPanel {
             .border_1()
             .border_color(border)
             .bg(cx.theme().secondary)
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(Self::card_header(
-                        IconName::Info,
-                        tr("连接", "Connection"),
-                        cx,
-                    ))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if server.is_some() { success } else { muted })
-                            .child(if server.is_some() {
-                                tr("已连接", "connected")
-                            } else {
-                                tr("未连接", "not connected")
-                            }),
-                    ),
-            )
+            .child(Self::card_header(
+                IconName::Info,
+                tr("连接", "Connection"),
+                cx,
+            ))
             .child(self.render_connection_body(cx, busy, muted))
     }
 
@@ -501,24 +499,19 @@ impl ConnectionPanel {
         muted: gpui_kit::Hsla,
     ) -> impl IntoElement {
         let server = self.connected.as_ref();
-        let field_row = |label: &'static str, value: String, mono: bool| {
-            h_flex()
-                .gap_2()
-                .items_start()
-                .text_sm()
+        let success_color = cx.theme().success;
+        let field_block = |label: &'static str, value: String, mono: bool, success: bool| {
+            v_flex()
+                .gap(px(2.))
+                .min_w_0()
+                .child(div().text_xs().text_color(muted).child(label))
                 .child(
                     div()
-                        .w_16()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
+                        .text_sm()
                         .min_w_0()
+                        .truncate()
                         .when(mono, |this| this.font_family("Consolas"))
+                        .when(success, |this| this.text_color(success_color))
                         .child(value),
                 )
         };
@@ -527,26 +520,36 @@ impl ConnectionPanel {
             .min_h_0()
             .gap_2()
             .overflow_y_scrollbar()
-            .child(field_row(
+            .child(field_block(
                 tr("服务器", "Server"),
                 self.connected_prog_id()
                     .unwrap_or_else(|| tr("（未连接）", "(not connected)"))
                     .to_string(),
                 false,
+                server.is_some(),
             ))
             .when_some(server, |this, server| {
-                this.child(field_row(tr("CLSID", "CLSID"), server.clsid.clone(), true))
-                    .child(field_row(
-                        tr("类型", "Type"),
-                        server.user_type.clone().unwrap_or_else(|| "—".to_string()),
-                        false,
-                    ))
+                this.child(field_block(
+                    tr("CLSID", "CLSID"),
+                    server.clsid.clone(),
+                    true,
+                    false,
+                ))
+                .child(field_block(
+                    tr("类型", "Type"),
+                    server.user_type.clone().unwrap_or_else(|| "—".to_string()),
+                    false,
+                    false,
+                ))
             })
             .when(server.is_none(), |this| {
                 this.child(div().text_sm().text_color(muted).child(tr(
                     "在左侧选择一个服务器并点击连接。",
                     "Pick a server on the left to connect.",
                 )))
+            })
+            .when_some(self.status_error.clone(), |this, error| {
+                this.child(div().text_sm().text_color(cx.theme().danger).child(error))
             })
             .child(
                 h_flex()
@@ -580,20 +583,13 @@ impl ConnectionPanel {
     fn render_status_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let field_row = |label: &'static str, value: String| {
-            h_flex()
-                .gap_2()
-                .items_start()
-                .text_sm()
-                .child(
-                    div()
-                        .w_16()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(label),
-                )
-                .child(div().flex_1().min_w_0().child(value))
+        let field_cell = |label: &'static str, value: String| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(div().text_xs().text_color(muted).child(label))
+                .child(div().text_sm().min_w_0().truncate().child(value))
         };
         v_flex()
             .flex_1()
@@ -605,47 +601,68 @@ impl ConnectionPanel {
             .border_1()
             .border_color(border)
             .bg(cx.theme().secondary)
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(Self::card_header(
-                        IconName::ChartPie,
-                        tr("状态", "Status"),
-                        cx,
-                    )),
-            )
+            .child(Self::card_header(
+                IconName::ChartPie,
+                tr("服务器状态", "Status"),
+                cx,
+            ))
             .child(
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .gap_2()
+                    .gap(px(6.))
                     .overflow_y_scrollbar()
                     .when_some(self.status.as_ref(), |this, status| {
-                        this.child(field_row(tr("状态", "State"), status.server_state.clone()))
-                            .child(field_row(tr("厂商", "Vendor"), status.vendor_info.clone()))
-                            .child(field_row(tr("版本", "Version"), status.version.clone()))
-                            .child(field_row(
-                                tr("启动时间", "Start"),
-                                status.start_time.clone(),
-                            ))
-                            .child(field_row(
-                                tr("当前时间", "Current"),
-                                status.current_time.clone(),
-                            ))
-                            .child(field_row(
-                                tr("最后更新", "Last update"),
-                                status.last_update_time.clone(),
-                            ))
-                            .child(field_row(
-                                tr("组数", "Groups"),
-                                status.group_count.to_string(),
-                            ))
-                            .child(field_row(
-                                tr("带宽", "Bandwidth"),
-                                status.band_width.to_string(),
-                            ))
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .items_start()
+                                .child(field_cell(tr("状态", "State"), status.server_state.clone()))
+                                .child(field_cell(
+                                    tr("厂商", "Vendor"),
+                                    status.vendor_info.clone(),
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .items_start()
+                                .child(field_cell(tr("版本", "Version"), status.version.clone()))
+                                .child(field_cell(
+                                    tr("启动时间", "Start"),
+                                    status.start_time.clone(),
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .items_start()
+                                .child(field_cell(
+                                    tr("当前时间", "Current"),
+                                    status.current_time.clone(),
+                                ))
+                                .child(field_cell(
+                                    tr("最后更新", "Last update"),
+                                    status.last_update_time.clone(),
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .items_start()
+                                .child(field_cell(
+                                    tr("组数", "Groups"),
+                                    status.group_count.to_string(),
+                                ))
+                                .child(field_cell(
+                                    tr("带宽", "Bandwidth"),
+                                    status.band_width.to_string(),
+                                )),
+                        )
                     })
                     .when(self.status.is_none(), |this| {
                         this.child(div().text_sm().text_color(muted).child(tr(
@@ -687,5 +704,25 @@ mod tests {
             input_signature("127.0.0.1", "", "", ""),
             "a real host change must still change the signature"
         );
+    }
+
+    #[test]
+    fn status_dto_renders_missing_times_as_na() {
+        let dto = ServerStatusDto::from(ServerStatus {
+            start_time: None,
+            current_time: None,
+            last_update_time: None,
+            server_state: opc_da_client::ServerState::Running,
+            group_count: 0,
+            band_width: 0,
+            major_version: 1,
+            minor_version: 2,
+            build_number: 3,
+            vendor_info: String::new(),
+        });
+        assert_eq!(dto.start_time, "N/A");
+        assert_eq!(dto.current_time, "N/A");
+        assert_eq!(dto.last_update_time, "N/A");
+        assert_eq!(dto.version, "1.2 Build 3");
     }
 }

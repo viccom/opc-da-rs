@@ -6,8 +6,8 @@
 //! `tauri::async_runtime::Receiver` under Tauri 2's default runtime).
 //! We immediately move the receiver into a spawned runner task along
 //! with the `Arc<OpcDaClient>` (so the runner can call `unsubscribe`
-//! on teardown) and a Tauri `Channel<TagUpdate>` (so the WebView can
-//! receive the stream).
+//! on teardown) and a Tauri `Channel<SubscriptionEventDto>` (batched updates
+//! so the WebView can receive the stream without per-value IPC overhead).
 //!
 //! ## Teardown contract (P0 audit fix)
 //!
@@ -34,7 +34,7 @@ use opc_da_client::{FusionReader, FusionReaderOptions};
 use crate::error::DesktopResult;
 use crate::ipc::fusion_runner::run_fusion_subscription;
 use crate::ipc::subscription_runner::run_subscription;
-use crate::ipc::{FusionEventDto, TagUpdate};
+use crate::ipc::{FusionEventDto, SubscriptionEventDto};
 use crate::state::AppState;
 
 /// Result returned by `subscribe_tags`: the cookie used to identify
@@ -58,7 +58,7 @@ pub async fn subscribe_tags(
     state: State<'_, AppState>,
     tag_ids: Vec<String>,
     update_rate_ms: u32,
-    channel: Channel<TagUpdate>,
+    channel: Channel<SubscriptionEventDto>,
 ) -> DesktopResult<SubscriptionCreated> {
     let prog_id = state.prog_id().await?;
     // subscribe + register the cookie atomically under the client lock, so a

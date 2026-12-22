@@ -1,167 +1,171 @@
 /**
- * App — main shell.
+ * App — Fluent shell aligned with the GPUI client.
  *
- * Layout: a top strip (server picker + connection info) over a row that
- * splits into a left `GroupSidebar` and a main pane showing the selected
- * group's editor + filter + live tag table.
+ * Layout: three equal-height top cards (server / connection / status), a
+ * resizable group sidebar, the active group editor + filter toolbar + live
+ * table, and a 28px status bar.
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import { ServerPanel } from "./components/ServerPanel";
+import { ConnectionPanel } from "./components/ConnectionPanel";
+import { StatusPanel } from "./components/StatusPanel";
+import { StatusBar } from "./components/StatusBar";
+import { GroupSidebar } from "./components/GroupSidebar";
 import { GroupEditor } from "./components/GroupEditor";
 import { FilterBar } from "./components/FilterBar";
 import { TagTable } from "./components/TagTable";
-import { GroupSidebar } from "./components/GroupSidebar";
+import { Icon } from "./components/Icon";
 import { useConnectionStore } from "./stores/connection";
 import { useSubscriptionStore } from "./stores/subscription";
 import { getServerStatus, type ServerStatus } from "./api/tauri";
+import { formatError } from "./lib/errors";
+import { tr } from "./lib/i18n";
+
+const SIDEBAR_KEY = "opc-da-desktop:sidebar-width";
+
+function initialSidebarWidth(): number {
+    try {
+        const stored = Number(localStorage.getItem(SIDEBAR_KEY));
+        if (Number.isFinite(stored) && stored >= 200 && stored <= 360) return stored;
+    } catch {
+        // ignore
+    }
+    return 248;
+}
 
 export default function App() {
     const progId = useConnectionStore((s) => s.progId);
-    const servers = useConnectionStore((s) => s.servers);
-    const error = useConnectionStore((s) => s.error);
-    const activeGroup = useSubscriptionStore((s) =>
-        s.activeGroupId ? s.groups.get(s.activeGroupId) : undefined,
-    );
-    const connectedServer = progId
-        ? servers.find((s) => s.prog_id === progId)
-        : undefined;
+    const refreshServers = useConnectionStore((s) => s.refresh);
+    const hasGroups = useSubscriptionStore((s) => s.groups.size > 0);
+    const activeGroupId = useSubscriptionStore((s) => s.activeGroupId);
 
     const [status, setStatus] = useState<ServerStatus | null>(null);
     const [statusBusy, setStatusBusy] = useState(false);
+    const [statusError, setStatusError] = useState<string | null>(null);
+    const [sidebarWidth, setSidebarWidth] = useState(initialSidebarWidth);
+    const resizing = useRef(false);
+    const bootstrapped = useRef(false);
+    const statusSeq = useRef(0);
+
+    // List servers once at startup instead of waiting for a manual Refresh.
+    useEffect(() => {
+        if (bootstrapped.current) return;
+        bootstrapped.current = true;
+        void refreshServers();
+    }, [refreshServers]);
+
+    // Status belongs to the currently bound server; drop it on switch/disconnect
+    // and invalidate any in-flight status request.
+    useEffect(() => {
+        statusSeq.current += 1;
+        setStatus(null);
+        setStatusError(null);
+        setStatusBusy(false);
+    }, [progId]);
+
+    useEffect(() => {
+        try {
+            localStorage.setItem(SIDEBAR_KEY, String(sidebarWidth));
+        } catch {
+            // ignore
+        }
+    }, [sidebarWidth]);
+
     const refreshStatus = async () => {
         if (!progId) return;
+        const request = statusSeq.current + 1;
+        statusSeq.current = request;
+        const target = progId;
         setStatusBusy(true);
+        setStatusError(null);
         try {
-            setStatus(await getServerStatus());
-        } catch {
+            const result = await getServerStatus();
+            if (
+                statusSeq.current !== request ||
+                useConnectionStore.getState().progId !== target
+            ) {
+                return; // stale response after a server switch/disconnect
+            }
+            setStatus(result);
+        } catch (e) {
+            if (statusSeq.current !== request) return;
             setStatus(null);
+            setStatusError(formatError(e));
         } finally {
-            setStatusBusy(false);
+            if (statusSeq.current === request) setStatusBusy(false);
         }
+    };
+
+    const startResize = (e: PointerEvent<HTMLDivElement>) => {
+        e.preventDefault();
+        resizing.current = true;
+        const startX = e.clientX;
+        const startWidth = sidebarWidth;
+        const onMove = (ev: globalThis.PointerEvent) => {
+            if (!resizing.current) return;
+            setSidebarWidth(Math.min(360, Math.max(200, startWidth + ev.clientX - startX)));
+        };
+        const onUp = () => {
+            resizing.current = false;
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
     };
 
     return (
         <div className="app">
-            <div className="topbar">
+            <div className="top-cards">
                 <ServerPanel />
-                <div className="panel">
-                    <h3>2. Connection</h3>
-                    <div className="field">
-                        <label>Server</label>
-                        <span style={{ flex: 1, color: progId ? "#4ec9b0" : "#858585" }}>
-                            {progId ?? "(not connected)"}
-                        </span>
-                    </div>
-                    {connectedServer && (
-                        <>
-                            <div className="field">
-                                <label>CLSID</label>
-                                <span
-                                    style={{
-                                        flex: 1,
-                                        fontFamily: "monospace",
-                                        fontSize: "0.85em",
-                                        color: "#858585",
-                                        wordBreak: "break-all",
-                                    }}
-                                >
-                                    {connectedServer.clsid}
-                                </span>
-                            </div>
-                            <div className="field">
-                                <label>Type</label>
-                                <span style={{ flex: 1, color: "#858585" }}>
-                                    {connectedServer.user_type ?? "—"}
-                                </span>
-                            </div>
-                        </>
-                    )}
-                    {progId && (
-                        <div className="field">
-                            <label>Status</label>
-                            <button
-                                onClick={refreshStatus}
-                                disabled={statusBusy}
-                                style={{ flex: 1 }}
-                            >
-                                {statusBusy ? "…" : "Refresh Status"}
-                            </button>
-                        </div>
-                    )}
-                    {status && (
-                        <>
-                            <div className="field">
-                                <label>State</label>
-                                <span style={{ flex: 1, color: "#4ec9b0" }}>
-                                    {status.server_state}
-                                </span>
-                            </div>
-                            <div className="field">
-                                <label>Vendor</label>
-                                <span style={{ flex: 1, color: "#858585" }}>
-                                    {status.vendor_info}
-                                </span>
-                            </div>
-                            <div className="field">
-                                <label>Version</label>
-                                <span style={{ flex: 1, color: "#858585" }}>
-                                    {status.version}
-                                </span>
-                            </div>
-                            <div className="field">
-                                <label>Start</label>
-                                <span style={{ flex: 1, color: "#858585" }}>
-                                    {status.start_time}
-                                </span>
-                            </div>
-                            <div className="field">
-                                <label>Current</label>
-                                <span style={{ flex: 1, color: "#858585" }}>
-                                    {status.current_time}
-                                </span>
-                            </div>
-                            <div className="field">
-                                <label>LastUpdate</label>
-                                <span style={{ flex: 1, color: "#858585" }}>
-                                    {status.last_update_time}
-                                </span>
-                            </div>
-                            <div className="field">
-                                <label>Groups</label>
-                                <span style={{ flex: 1, color: "#858585" }}>
-                                    {status.group_count}
-                                </span>
-                            </div>
-                            <div className="field">
-                                <label>BandWidth</label>
-                                <span style={{ flex: 1, color: "#858585" }}>
-                                    {status.band_width}
-                                </span>
-                            </div>
-                        </>
-                    )}
-                </div>
+                <ConnectionPanel
+                    statusBusy={statusBusy}
+                    statusError={statusError}
+                    onRefreshStatus={() => void refreshStatus()}
+                />
+                <StatusPanel status={status} />
             </div>
-            <div className="main">
+
+            <div
+                className="main"
+                style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
+            >
                 <GroupSidebar />
+                <div
+                    className="resizer"
+                    onPointerDown={startResize}
+                    title={tr("拖动调整侧栏宽度", "Drag to resize the sidebar")}
+                />
                 <div className="main-content">
-                    {activeGroup ? (
+                    {hasGroups && activeGroupId ? (
                         <>
                             <GroupEditor />
                             <FilterBar />
-                            <div style={{ flex: 1, overflow: "hidden" }}>
-                                <TagTable />
-                            </div>
+                            <TagTable />
                         </>
                     ) : (
-                        <div className="empty">
-                            No group selected. Create one in the left sidebar.
+                        <div className="table-wrap">
+                            <div className="empty-state">
+                                <Icon name="inbox" size={36} />
+                                <span>
+                                    {hasGroups
+                                        ? tr(
+                                              "在左侧选择一个订阅组。",
+                                              "Select a group in the left sidebar.",
+                                          )
+                                        : tr(
+                                              "还没有订阅组。请在左侧新建。",
+                                              "No group yet. Create one in the left sidebar.",
+                                          )}
+                                </span>
+                            </div>
                         </div>
                     )}
                 </div>
             </div>
-            {error && <div className="statusbar error">{error}</div>}
+
+            <StatusBar />
         </div>
     );
 }

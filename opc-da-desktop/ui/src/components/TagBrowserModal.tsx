@@ -1,18 +1,19 @@
 /**
- * TagBrowserModal — left branch tree + right leaf list, multi-select.
+ * Add Tags dialog: lazy branch tree (left) + virtualized leaf list (right).
  *
- * Backed by the lazy `browse_children` IPC:
- * - Clicking a branch *row* selects it AND loads its leaves (right pane).
- * - Clicking ▸ toggles subtree expansion (loads child branches).
- * Opening the modal loads root's children first.
- *
- * Matrikon Simulation is hierarchical (Random / Bucket Brigade / … branches,
- * each holding leaf tags), which is exactly what this tree renders.
+ * - Clicking a branch row selects it and loads its leaves.
+ * - Chevron toggles subtree expansion; double-clicking a row also toggles.
+ * - Add keeps the dialog open and clears the current selection so tags from
+ *   several nodes can be added in one session (GPUI behaviour).
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { useConnectionStore } from "../stores/connection";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { browseChildren, type BranchNode, type LeafNode } from "../api/tauri";
+import { useConnectionStore } from "../stores/connection";
+import { formatError } from "../lib/errors";
+import { tr } from "../lib/i18n";
+import { Icon } from "./Icon";
 
 const ROOT_KEY = "__root__";
 const branchKey = (id: string | null) => (id === null ? ROOT_KEY : id);
@@ -33,46 +34,75 @@ export function TagBrowserModal({ onAdd, onClose }: Props) {
     const [selectedLeaves, setSelectedLeaves] = useState<Set<string>>(new Set());
     const [leafFilter, setLeafFilter] = useState("");
     const [error, setError] = useState<string | null>(null);
-    const [loadingKey, setLoadingKey] = useState<string | null>(null);
+    const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set());
 
-    // Load root children on open.
+    const inFlight = useRef<Set<string>>(new Set());
+    const filterRef = useRef<HTMLInputElement>(null);
+    const leafScrollRef = useRef<HTMLDivElement>(null);
+    const onCloseRef = useRef(onClose);
+
+    useEffect(() => {
+        onCloseRef.current = onClose;
+    }, [onClose]);
+
+    // Focus the filter once; Escape always calls the latest close handler.
+    useEffect(() => {
+        filterRef.current?.focus();
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === "Escape") onCloseRef.current();
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, []);
+
+    // Load root children once per connection.
     useEffect(() => {
         setError(null);
-        setLoadingKey(ROOT_KEY);
+        setLoadingKeys((s) => new Set(s).add(ROOT_KEY));
         browseChildren(null)
-            .then((c) => {
-                setRoots(c.branches);
-                setLeavesByBranch((m) => new Map(m).set(ROOT_KEY, c.leaves));
+            .then((children) => {
+                setRoots(children.branches);
+                setLeavesByBranch((m) => new Map(m).set(ROOT_KEY, children.leaves));
             })
-            .catch((e) => setError(String(e)))
-            .finally(() => setLoadingKey(null));
+            .catch((e) => setError(formatError(e)))
+            .finally(() =>
+                setLoadingKeys((s) => {
+                    const next = new Set(s);
+                    next.delete(ROOT_KEY);
+                    return next;
+                }),
+            );
     }, [progId]);
 
-    // Ensure a branch's children + leaves are loaded (idempotent on the cache).
     const ensureLoaded = useCallback(
         async (branchId: string) => {
-            if (leavesByBranch.has(branchId)) return;
-            setLoadingKey(branchId);
+            if (leavesByBranch.has(branchId) || inFlight.current.has(branchId)) return;
+            inFlight.current.add(branchId);
+            setLoadingKeys((s) => new Set(s).add(branchId));
             try {
-                const c = await browseChildren(branchId);
-                setChildBranches((m) => new Map(m).set(branchId, c.branches));
-                setLeavesByBranch((m) => new Map(m).set(branchId, c.leaves));
+                const children = await browseChildren(branchId);
+                setChildBranches((m) => new Map(m).set(branchId, children.branches));
+                setLeavesByBranch((m) => new Map(m).set(branchId, children.leaves));
             } catch (e) {
-                setError(String(e));
+                setError(formatError(e));
             } finally {
-                setLoadingKey(null);
+                inFlight.current.delete(branchId);
+                setLoadingKeys((s) => {
+                    const next = new Set(s);
+                    next.delete(branchId);
+                    return next;
+                });
             }
         },
         [leavesByBranch],
     );
 
-    // Click a branch row: select it + load its leaves into the right pane.
     const pickBranch = (id: string | null) => {
         setSelectedBranch(id);
+        setError(null);
         if (id !== null) void ensureLoaded(id);
     };
 
-    // Click ▸: toggle subtree expansion (ensures child branches loaded).
     const toggleExpand = (branch: BranchNode) => {
         void ensureLoaded(branch.id);
         setExpanded((s) => {
@@ -85,14 +115,31 @@ export function TagBrowserModal({ onAdd, onClose }: Props) {
 
     const currentKey = branchKey(selectedBranch);
     const currentLeaves = leavesByBranch.get(currentKey) ?? [];
-    const isLoading = loadingKey === currentKey;
+    const loadingCurrent = loadingKeys.has(currentKey);
+
     const visibleLeaves = useMemo(() => {
         const f = leafFilter.trim().toLowerCase();
         if (!f) return currentLeaves;
         return currentLeaves.filter(
-            (l) => l.name.toLowerCase().includes(f) || l.item_id.toLowerCase().includes(f),
+            (leaf) =>
+                leaf.name.toLowerCase().includes(f) ||
+                leaf.item_id.toLowerCase().includes(f),
         );
     }, [currentLeaves, leafFilter]);
+
+    const leafVirtualizer = useVirtualizer({
+        count: visibleLeaves.length,
+        getScrollElement: () => leafScrollRef.current,
+        estimateSize: () => 28,
+        overscan: 12,
+    });
+
+    // Reset the leaf list to the top when switching nodes or filtering.
+    useEffect(() => {
+        if (visibleLeaves.length > 0) leafVirtualizer.scrollToIndex(0);
+        // scrollToIndex is stable; only node/filter changes should reset scroll.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [currentKey, leafFilter]);
 
     const toggleLeaf = (itemId: string) => {
         setSelectedLeaves((s) => {
@@ -103,120 +150,201 @@ export function TagBrowserModal({ onAdd, onClose }: Props) {
         });
     };
 
+    const addSelected = () => {
+        if (selectedLeaves.size === 0) return;
+        onAdd(Array.from(selectedLeaves));
+        setSelectedLeaves(new Set());
+    };
+
     const renderBranch = (branch: BranchNode, depth: number) => {
         const isExpanded = expanded.has(branch.id);
         const isSelected = selectedBranch === branch.id;
         const kids = childBranches.get(branch.id) ?? [];
+        const loading = loadingKeys.has(branch.id);
         return (
             <div key={branch.id}>
                 <div
-                    className={`tree-node ${isSelected ? "selected" : ""}`}
-                    style={{ paddingLeft: 8 + depth * 14 }}
+                    className={`tree-row${isSelected ? " selected" : ""}`}
+                    style={{ paddingLeft: 4 + depth * 16 }}
                     onClick={() => pickBranch(branch.id)}
+                    onDoubleClick={() => toggleExpand(branch)}
                 >
-                    <span
-                        className="tree-twisty"
+                    <button
+                        type="button"
+                        className="tree-twist"
                         onClick={(e) => {
                             e.stopPropagation();
                             toggleExpand(branch);
                         }}
+                        aria-label={
+                            isExpanded ? tr("折叠分支", "Collapse branch") : tr("展开分支", "Expand branch")
+                        }
                     >
-                        {isExpanded ? "▾" : "▸"}
+                        <Icon name={isExpanded ? "chevron-down" : "chevron-right"} size={14} />
+                    </button>
+                    <Icon
+                        name={isExpanded ? "folder-open" : "folder"}
+                        size={15}
+                        className="tree-icon"
+                    />
+                    <span className="tree-name" title={branch.id}>
+                        {branch.name}
                     </span>
-                    📁 {branch.name}
+                    {loading && <Icon name="loader" size={14} spin className="muted" />}
                 </div>
-                {isExpanded && kids.map((k) => renderBranch(k, depth + 1))}
+                {isExpanded && kids.map((child) => renderBranch(child, depth + 1))}
             </div>
         );
     };
 
     return (
         <div className="modal-backdrop" onClick={onClose}>
-            <div className="modal" onClick={(e) => e.stopPropagation()}>
-                <div className="modal-header">Add Tags from {progId ?? "(not connected)"}</div>
-                {error && <div style={{ padding: 8, color: "#f48771" }}>{error}</div>}
+            <div
+                className="modal"
+                role="dialog"
+                aria-modal="true"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <header className="modal-header">
+                    {tr("添加标签 —", "Add Tags from")} {progId ?? tr("（根）", "(root)")}
+                </header>
+                {error && <div className="modal-error error-text">{error}</div>}
                 <div className="modal-body">
-                    <div className="tree">
+                    <div className="browser-tree">
                         <div
-                            className={`tree-node ${selectedBranch === null ? "selected" : ""}`}
-                            style={{ paddingLeft: 8 }}
+                            className={`tree-row${selectedBranch === null ? " selected" : ""}`}
                             onClick={() => pickBranch(null)}
                         >
-                            <span className="tree-twisty"> </span>
-                            🌐 {progId ?? "(root)"}
+                            <span className="tree-twist" />
+                            <Icon name="globe" size={15} className="tree-icon" />
+                            <span className="tree-name">{progId ?? tr("（根）", "(root)")}</span>
                         </div>
-                        {roots.map((b) => renderBranch(b, 1))}
-                    </div>
-                    <div className="leaf-pane">
-                        <div className="leaf-toolbar">
-                            <input
-                                type="text"
-                                placeholder="filter leaves…"
-                                value={leafFilter}
-                                onChange={(e) => setLeafFilter(e.target.value)}
-                                style={{ flex: 1, padding: "2px 6px" }}
-                            />
-                            <button
-                                className="mini"
-                                onClick={() =>
-                                    setSelectedLeaves(
-                                        (s) =>
-                                            new Set([
-                                                ...s,
-                                                ...visibleLeaves.map((l) => l.item_id),
-                                            ]),
-                                    )
-                                }
-                                disabled={visibleLeaves.length === 0}
-                                title="Select all visible leaves"
-                            >
-                                All
-                            </button>
-                            <button
-                                className="mini"
-                                onClick={() => setSelectedLeaves(new Set())}
-                                disabled={selectedLeaves.size === 0}
-                                title="Clear selection"
-                            >
-                                None
-                            </button>
-                        </div>
-                        <div className="leaf-list">
-                            {isLoading ? (
-                                <div style={{ padding: 8, color: "#858585", fontSize: 11 }}>
-                                    Loading…
+                        <div className="tree-scroll">
+                            {loadingKeys.has(ROOT_KEY) && roots.length === 0 ? (
+                                <div className="hint-text" style={{ padding: 8 }}>
+                                    {tr("加载中…", "Loading…")}
                                 </div>
-                            ) : visibleLeaves.length === 0 ? (
-                                <div style={{ padding: 8, color: "#858585", fontSize: 11 }}>
-                                    No tags under this node.
+                            ) : roots.length === 0 ? (
+                                <div className="hint-text" style={{ padding: 8 }}>
+                                    {tr("此节点下没有分支。", "No branches under this node.")}
                                 </div>
                             ) : (
-                                visibleLeaves.map((l) => (
-                                    <div
-                                        key={l.item_id}
-                                        className={`leaf ${selectedLeaves.has(l.item_id) ? "selected" : ""}`}
-                                        onClick={() => toggleLeaf(l.item_id)}
-                                        title={l.item_id}
-                                    >
-                                        {selectedLeaves.has(l.item_id) ? "☑" : "☐"} {l.name}
-                                    </div>
-                                ))
+                                roots.map((branch) => renderBranch(branch, 0))
+                            )}
+                        </div>
+                    </div>
+
+                    <div className="leaf-pane">
+                        <div className="leaf-toolbar">
+                            <div className="search-box">
+                                <Icon name="search" size={14} />
+                                <input
+                                    ref={filterRef}
+                                    className="input"
+                                    value={leafFilter}
+                                    onChange={(e) => setLeafFilter(e.target.value)}
+                                    placeholder={tr("过滤标签…", "Filter leaves…")}
+                                />
+                            </div>
+                            <button
+                                className="btn btn-outline btn-sm"
+                                disabled={visibleLeaves.length === 0}
+                                onClick={() =>
+                                    setSelectedLeaves((s) => {
+                                        const next = new Set(s);
+                                        for (const leaf of visibleLeaves) next.add(leaf.item_id);
+                                        return next;
+                                    })
+                                }
+                            >
+                                {tr("全选", "All")}
+                            </button>
+                            <button
+                                className="btn btn-outline btn-sm"
+                                disabled={selectedLeaves.size === 0}
+                                onClick={() => setSelectedLeaves(new Set())}
+                            >
+                                {tr("清空", "None")}
+                            </button>
+                            <span className="leaf-count">
+                                {visibleLeaves.length} {tr("tags", "tags")}
+                            </span>
+                        </div>
+
+                        <div ref={leafScrollRef} className="leaf-scroll">
+                            {loadingCurrent ? (
+                                <div className="hint-text" style={{ padding: 10 }}>
+                                    {tr("加载中…", "Loading…")}
+                                </div>
+                            ) : visibleLeaves.length === 0 ? (
+                                <div className="hint-text" style={{ padding: 10 }}>
+                                    {tr("此节点下没有标签。", "No tags under this node.")}
+                                </div>
+                            ) : (
+                                <div
+                                    style={{
+                                        height: leafVirtualizer.getTotalSize(),
+                                        position: "relative",
+                                    }}
+                                >
+                                    {leafVirtualizer.getVirtualItems().map((vi) => {
+                                        const leaf = visibleLeaves[vi.index];
+                                        return (
+                                            <div
+                                                key={leaf.item_id}
+                                                className="leaf-row"
+                                                style={{
+                                                    position: "absolute",
+                                                    top: 0,
+                                                    left: 0,
+                                                    width: "100%",
+                                                    height: `${vi.size}px`,
+                                                    transform: `translateY(${vi.start}px)`,
+                                                }}
+                                                onClick={() => toggleLeaf(leaf.item_id)}
+                                                title={leaf.item_id}
+                                            >
+                                                <input
+                                                    type="checkbox"
+                                                    checked={selectedLeaves.has(leaf.item_id)}
+                                                    onChange={() => toggleLeaf(leaf.item_id)}
+                                                    onClick={(e) => e.stopPropagation()}
+                                                    aria-label={leaf.item_id}
+                                                />
+                                                <span className="leaf-name">{leaf.name}</span>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
                             )}
                         </div>
                     </div>
                 </div>
-                <div className="modal-footer">
-                    <span style={{ marginRight: "auto", alignSelf: "center", fontSize: 11 }}>
-                        {selectedLeaves.size} selected
+
+                <footer className="modal-footer">
+                    <span className="count">
+                        {selectedLeaves.size} {tr("已选", "selected")}
                     </span>
-                    <button onClick={onClose}>Cancel</button>
+                    <span className="spacer" />
                     <button
-                        onClick={() => onAdd(Array.from(selectedLeaves))}
+                        className="btn btn-outline"
                         disabled={selectedLeaves.size === 0}
+                        onClick={() => setSelectedLeaves(new Set())}
                     >
-                        Add {selectedLeaves.size > 0 ? `(${selectedLeaves.size})` : ""}
+                        {tr("取消选择", "Cancel selection")}
                     </button>
-                </div>
+                    <button
+                        className="btn btn-primary"
+                        disabled={selectedLeaves.size === 0}
+                        onClick={addSelected}
+                    >
+                        {tr("添加", "Add")}
+                        {selectedLeaves.size > 0 ? ` (${selectedLeaves.size})` : ""}
+                    </button>
+                    <button className="btn btn-outline" onClick={onClose}>
+                        {tr("关闭", "Close")}
+                    </button>
+                </footer>
             </div>
         </div>
     );

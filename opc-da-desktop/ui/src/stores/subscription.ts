@@ -1,16 +1,13 @@
 /**
  * Subscription state: multiple named subscription groups.
  *
- * Each group owns its own tag set, refresh rate, OPC cookie, and a
- * `Map<tag_id, TagUpdate>` rows table updated in real time by the group's
- * own Tauri `Channel<TagUpdate>`. The backend (`subscribe_tags`) supports
- * concurrent subscriptions (one OPC group per cookie); this store just
- * keeps them separated by a client-generated group id and exposes the
- * currently-selected group for the main pane.
+ * Each group owns its tag set, refresh rate, OPC cookie, and a
+ * `Map<tag_id, TagUpdate>` rows table. Channel updates are coalesced per
+ * animation frame so a 1000-tag stream does not re-render React per message.
  */
 
 import { create } from "zustand";
-import type { FusionEventDto, TagUpdate } from "../api/tauri";
+import type { FusionEventDto, SubscriptionEventDto, TagUpdate } from "../api/tauri";
 import {
     subscribeTags as subscribeApi,
     unsubscribeTags as unsubscribeApi,
@@ -19,8 +16,16 @@ import {
     unsubscribeFusionTags as unsubscribeFusionApi,
     subscribeFusionChannel,
 } from "../api/tauri";
+import { formatError } from "../lib/errors";
+import { tr } from "../lib/i18n";
 
 export type SubscriptionMode = "subscription" | "fusion";
+
+export interface LastWrite {
+    tagId: string;
+    success: boolean;
+    message: string;
+}
 
 export interface GroupState {
     id: string;
@@ -29,11 +34,13 @@ export interface GroupState {
     rate: number;
     /** Tag IDs chosen for this group (not yet necessarily subscribed). */
     tagIds: string[];
-    /** 订阅模式：纯订阅（OnDataChange）或融合（订阅优先+同步兜底）。 */
+    /** Rows selected in the table (stable across sort/filter). */
+    selected: Set<string>;
+    /** 纯订阅（OnDataChange）或融合（订阅优先 + 同步兜底）。 */
     mode: SubscriptionMode;
-    /** Backend cookie / fusion 句柄，subscribed 后非空，stopped 后 null。 */
+    /** Backend cookie / fusion handle; non-null while streaming. */
     cookie: number | null;
-    /** 融合模式状态（"推送模式" / "同步兜底：原因"）；纯订阅模式为 null。 */
+    /** Fusion status text (push mode / sync fallback); null for plain mode. */
     fusionStatus: string | null;
     /** Live values, keyed by tag id. */
     rows: Map<string, TagUpdate>;
@@ -45,46 +52,124 @@ interface SubscriptionState {
     groups: Map<string, GroupState>;
     activeGroupId: string | null;
     filter: string;
+    /** Server whose tag lists the groups belong to (GPUI's tags_server). */
+    tagsServer: string | null;
+    /** Last write result shown in the status bar. */
+    lastWrite: LastWrite | null;
 
     setFilter: (filter: string) => void;
+    setLastWrite: (write: LastWrite | null) => void;
 
-    /** Create a new empty group, select it, return its id. */
     addGroup: () => string;
-    /** Delete a group (stopping it first if active). */
     removeGroup: (id: string) => Promise<void>;
     setActive: (id: string) => void;
     setGroupName: (id: string, name: string) => void;
     setGroupRate: (id: string, rate: number) => void;
-    setGroupTags: (id: string, tagIds: string[]) => void;
-    /** 切订阅模式（若正在跑先 stop）。 */
     setGroupMode: (id: string, mode: SubscriptionMode) => Promise<void>;
 
-    /** Subscribe the group's tags (replaces any prior subscription for it). */
+    /** Merge tags into the group; restarts the stream when it is running. */
+    addTags: (id: string, tagIds: string[]) => number;
+    /** Remove tags from the group; restarts the stream when it is running. */
+    removeTags: (id: string, tagIds: string[]) => number;
+
+    setSelected: (id: string, tagIds: Iterable<string>) => void;
+    toggleSelected: (id: string, tagId: string) => void;
+    clearSelected: (id: string) => void;
+
     startGroup: (id: string) => Promise<void>;
-    /** Tear down the group's subscription. */
     stopGroup: (id: string) => Promise<void>;
-    /** Tear down ALL groups (a host switch invalidates every subscription). */
-    clearAll: () => Promise<void>;
-    /** 后端已停所有订阅（disconnect）；清 cookie/rows/channel，保留 groups 配置。 */
+    /** Host/credentials changed: stop streams, keep groups + tags, defer tag clear. */
+    onRebinding: () => void;
+    /** Connected to a server: clear tags only when it differs from tagsServer. */
+    onConnected: (progId: string) => void;
+    /** Backend disconnected: keep groups + tags, clear runtime state. */
     onDisconnected: () => void;
 }
 
 let groupSeq = 0;
-function nextGroupId(): string {
-    groupSeq += 1;
-    return `g${groupSeq}`;
-}
 
-// Tauri `Channel` 对象必须在前端保持 JS 引用——一旦被 GC，channel 就关闭，
-// 后端 `run_subscription` 的 `channel.send` 送不到任何 listener，订阅表格会
-// 一直空。每个订阅组的 channel 在此常驻，直到 stop/remove。
+// Tauri Channel objects must stay referenced from JS, or they are GC'd and the
+// backend's channel.send goes nowhere. Kept until stop/remove.
 const groupChannels = new Map<
     string,
     ReturnType<typeof subscribeTagsChannel> | ReturnType<typeof subscribeFusionChannel>
 >();
 
+/** Per-group generation counter: a stop/replace invalidates an in-flight start. */
+const runSeq = new Map<string, number>();
+function nextRunSeq(id: string): number {
+    const next = (runSeq.get(id) ?? 0) + 1;
+    runSeq.set(id, next);
+    return next;
+}
+
+function sameTagIds(a: readonly string[], b: readonly string[]): boolean {
+    return a.length === b.length && a.every((tag, index) => tag === b[index]);
+}
+
+async function unsubscribeByMode(mode: SubscriptionMode, cookie: number): Promise<void> {
+    const unsub = mode === "fusion" ? unsubscribeFusionApi : unsubscribeApi;
+    await unsub(cookie).catch(() => undefined);
+}
+
+/**
+ * Row-content version, separate from the structural group state.
+ *
+ * Data flushes mutate each group's `rows` Map in place and bump this counter,
+ * so only the active table re-renders (60 fps max); the sidebar/editor do not
+ * re-render and large Maps are never cloned per frame.
+ */
+const useRowsVersionStore = create<{ version: number }>(() => ({ version: 0 }));
+
+export function useGroupRowsVersion(): number {
+    return useRowsVersionStore((s) => s.version);
+}
+
 export const useSubscriptionStore = create<SubscriptionState>((set, get) => {
-    // Patch one group immutably (new Map → new group object).
+    // Pending per-frame row updates: group -> (tag -> latest value).
+    const pending = new Map<string, Map<string, TagUpdate>>();
+    let rafId: number | null = null;
+
+    const flushPending = () => {
+        rafId = null;
+        if (pending.size === 0) return;
+        let changed = false;
+        for (const [id, updates] of pending) {
+            const cur = get().groups.get(id);
+            if (!cur) continue;
+            // Mutate the live rows Map in place: no O(n) Map copy per frame.
+            for (const [tag, update] of updates) {
+                cur.rows.set(tag, update);
+                changed = true;
+            }
+        }
+        pending.clear();
+        if (changed) {
+            useRowsVersionStore.setState((s) => ({ version: s.version + 1 }));
+        }
+    };
+
+    const queueRows = (id: string, update: TagUpdate) => {
+        let rows = pending.get(id);
+        if (!rows) {
+            rows = new Map();
+            pending.set(id, rows);
+        }
+        rows.set(update.tag_id, update);
+        if (rafId === null) {
+            rafId = requestAnimationFrame(flushPending);
+        }
+    };
+
+    const dropPending = (id?: string) => {
+        if (id === undefined) pending.clear();
+        else pending.delete(id);
+        if (pending.size === 0 && rafId !== null) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+        }
+    };
+
     const patchGroup = (id: string, patch: Partial<GroupState>) => {
         set((state) => {
             const cur = state.groups.get(id);
@@ -95,20 +180,51 @@ export const useSubscriptionStore = create<SubscriptionState>((set, get) => {
         });
     };
 
+    const clearRuntime = (tagIdsToo: boolean) => {
+        for (const id of get().groups.keys()) nextRunSeq(id);
+        groupChannels.clear();
+        dropPending();
+        set((state) => {
+            const next = new Map<string, GroupState>();
+            for (const g of state.groups.values()) {
+                next.set(g.id, {
+                    ...g,
+                    tagIds: tagIdsToo ? [] : g.tagIds,
+                    selected: new Set(),
+                    cookie: null,
+                    rows: new Map(),
+                    fusionStatus: null,
+                    busy: false,
+                    error: null,
+                });
+            }
+            return {
+                groups: next,
+                tagsServer: tagIdsToo ? null : state.tagsServer,
+                lastWrite: null,
+            };
+        });
+    };
+
     return {
         groups: new Map(),
         activeGroupId: null,
         filter: "",
+        tagsServer: null,
+        lastWrite: null,
 
         setFilter: (filter) => set({ filter }),
+        setLastWrite: (lastWrite) => set({ lastWrite }),
 
         addGroup: () => {
-            const id = nextGroupId();
+            groupSeq += 1;
+            const id = `g${groupSeq}`;
             const group: GroupState = {
                 id,
-                name: `Group ${get().groups.size + 1}`,
+                name: `Group ${groupSeq}`,
                 rate: 1000,
                 tagIds: [],
+                selected: new Set(),
                 mode: "subscription",
                 cookie: null,
                 fusionStatus: null,
@@ -126,11 +242,14 @@ export const useSubscriptionStore = create<SubscriptionState>((set, get) => {
 
         removeGroup: async (id) => {
             const g = get().groups.get(id);
+            nextRunSeq(id);
             if (g && g.cookie !== null) {
                 const unsub = g.mode === "fusion" ? unsubscribeFusionApi : unsubscribeApi;
                 await unsub(g.cookie).catch(() => undefined);
             }
             groupChannels.delete(id);
+            dropPending(id);
+            runSeq.delete(id);
             set((state) => {
                 const next = new Map(state.groups);
                 next.delete(id);
@@ -145,72 +264,191 @@ export const useSubscriptionStore = create<SubscriptionState>((set, get) => {
         setActive: (id) => set({ activeGroupId: id }),
 
         setGroupName: (id, name) => patchGroup(id, { name }),
-        setGroupRate: (id, rate) => patchGroup(id, { rate }),
-        setGroupTags: (id, tagIds) => patchGroup(id, { tagIds }),
+
+        setGroupRate: (id, rate) => {
+            const next = Number.isFinite(rate)
+                ? Math.min(60_000, Math.max(1, Math.floor(rate)))
+                : 1000;
+            patchGroup(id, { rate: next });
+        },
+
         setGroupMode: async (id, mode) => {
             const g = get().groups.get(id);
             if (!g || g.mode === mode) return;
-            // 切模式前先停当前订阅（cookie / fusion sub_id 语义不同，不能复用）。
-            if (g.cookie !== null) {
-                await get().stopGroup(id);
-            }
+            if (g.cookie !== null) await get().stopGroup(id);
             patchGroup(id, { mode, fusionStatus: null });
         },
 
+        addTags: (id, tagIds) => {
+            const g = get().groups.get(id);
+            if (!g) return 0;
+            const merged = new Set(g.tagIds);
+            const before = merged.size;
+            for (const tag of tagIds) merged.add(tag);
+            if (merged.size === before) return 0;
+            patchGroup(id, { tagIds: Array.from(merged), error: null });
+            if (g.cookie !== null) void get().startGroup(id);
+            return merged.size - before;
+        },
+
+        removeTags: (id, tagIds) => {
+            const g = get().groups.get(id);
+            if (!g) return 0;
+            const drop = new Set(tagIds);
+            const kept = g.tagIds.filter((t) => !drop.has(t));
+            if (kept.length === g.tagIds.length) return 0;
+            const rows = new Map(g.rows);
+            const selected = new Set(g.selected);
+            for (const tag of drop) {
+                rows.delete(tag);
+                selected.delete(tag);
+            }
+            patchGroup(id, { tagIds: kept, rows, selected });
+            if (g.cookie !== null) {
+                // Removing the last tag must stop the stream (startGroup rejects
+                // empty tag sets), otherwise the old subscription keeps pushing.
+                if (kept.length === 0) void get().stopGroup(id);
+                else void get().startGroup(id);
+            }
+            return g.tagIds.length - kept.length;
+        },
+
+        setSelected: (id, tagIds) => patchGroup(id, { selected: new Set(tagIds) }),
+
+        toggleSelected: (id, tagId) => {
+            const g = get().groups.get(id);
+            if (!g) return;
+            const selected = new Set(g.selected);
+            if (selected.has(tagId)) selected.delete(tagId);
+            else selected.add(tagId);
+            patchGroup(id, { selected });
+        },
+
+        clearSelected: (id) => patchGroup(id, { selected: new Set() }),
+
         startGroup: async (id) => {
             const g = get().groups.get(id);
-            if (!g || g.tagIds.length === 0) return;
+            if (!g) return;
+            if (g.tagIds.length === 0) {
+                // A concurrent remove may have emptied the group while a restart
+                // was settling; always leave it stopped instead of stuck busy.
+                if (g.cookie !== null) await get().stopGroup(id);
+                else {
+                    patchGroup(id, {
+                        busy: false,
+                        rows: new Map(),
+                        fusionStatus: null,
+                    });
+                }
+                return;
+            }
+            const seq = nextRunSeq(id);
+            dropPending(id);
+            const requested = { tags: g.tagIds.slice(), rate: g.rate, mode: g.mode };
             patchGroup(id, { busy: true, error: null, fusionStatus: null });
             try {
-                // Replace any prior subscription for this group first.
                 if (g.cookie !== null) {
-                    const unsub = g.mode === "fusion" ? unsubscribeFusionApi : unsubscribeApi;
-                    await unsub(g.cookie).catch(() => undefined);
+                    await unsubscribeByMode(g.mode, g.cookie);
+                    if (runSeq.get(id) !== seq) return;
                     patchGroup(id, { cookie: null, rows: new Map() });
                 }
-                // Each group gets its own Channel; onmessage routes by id.
-                // 必须存进 groupChannels 常驻，否则函数返回后 GC 关闭 channel。
+
+                let cookie: number;
+                let cleanupChannel: () => void;
                 if (g.mode === "fusion") {
-                    // 融合：订阅优先，订阅不通自动同步兜底。事件流 FusionEventDto。
                     const channel = subscribeFusionChannel();
                     groupChannels.set(id, channel);
+                    cleanupChannel = () => {
+                        if (groupChannels.get(id) === channel) groupChannels.delete(id);
+                    };
                     channel.onmessage = (ev: FusionEventDto) => {
+                        if (runSeq.get(id) !== seq) return;
                         const cur = get().groups.get(id);
                         if (!cur) return;
-                        if (ev.kind === "Data") {
-                            const rows = new Map(cur.rows);
-                            rows.set(ev.tag_id, ev);
-                            patchGroup(id, { rows });
+                        if (ev.kind === "Batch") {
+                            for (const update of ev.values) queueRows(id, update);
                         } else if (ev.kind === "Subscribed") {
-                            patchGroup(id, { fusionStatus: "推送模式" });
+                            patchGroup(id, {
+                                fusionStatus: tr("推送模式", "Push mode"),
+                            });
                         } else {
-                            patchGroup(id, { fusionStatus: `同步兜底：${ev.message}` });
+                            patchGroup(id, {
+                                fusionStatus:
+                                    tr("同步兜底：", "Sync fallback: ") + ev.message,
+                            });
                         }
                     };
-                    const { cookie } = await subscribeFusionApi(g.tagIds, g.rate, channel);
-                    patchGroup(id, { cookie, busy: false });
+                    cookie = (await subscribeFusionApi(requested.tags, requested.rate, channel))
+                        .cookie;
                 } else {
-                    // 纯订阅：OnDataChange 推送。
                     const channel = subscribeTagsChannel();
                     groupChannels.set(id, channel);
-                    channel.onmessage = (update: TagUpdate) => {
-                        const cur = get().groups.get(id);
-                        if (!cur) return;
-                        const rows = new Map(cur.rows);
-                        rows.set(update.tag_id, update);
-                        patchGroup(id, { rows });
+                    cleanupChannel = () => {
+                        if (groupChannels.get(id) === channel) groupChannels.delete(id);
                     };
-                    const { cookie } = await subscribeApi(g.tagIds, g.rate, channel);
-                    patchGroup(id, { cookie, busy: false });
+                    channel.onmessage = (ev: SubscriptionEventDto) => {
+                        // Drop late messages from a stopped/replaced channel.
+                        if (runSeq.get(id) !== seq || !get().groups.has(id)) return;
+                        if (ev.kind === "Batch") {
+                            for (const update of ev.values) queueRows(id, update);
+                        }
+                    };
+                    cookie = (await subscribeApi(requested.tags, requested.rate, channel)).cookie;
                 }
+
+                // The group may have been stopped/removed/replaced while subscribe
+                // was in flight.
+                if (runSeq.get(id) !== seq) {
+                    await unsubscribeByMode(g.mode, cookie);
+                    cleanupChannel();
+                    return;
+                }
+                const cur = get().groups.get(id);
+                if (!cur) {
+                    await unsubscribeByMode(g.mode, cookie);
+                    cleanupChannel();
+                    return;
+                }
+
+                // Tag set / rate changed during the subscribe round-trip: do not
+                // present a subscription that does not match the UI. Removing the
+                // last tag stops; anything else re-subscribes with the new state.
+                const tagsChanged = !sameTagIds(cur.tagIds, requested.tags);
+                const needsRestart =
+                    cur.rate !== requested.rate || cur.mode !== requested.mode || tagsChanged;
+                if (cur.tagIds.length === 0 || needsRestart) {
+                    await unsubscribeByMode(g.mode, cookie);
+                    cleanupChannel();
+                    if (runSeq.get(id) !== seq) return;
+                    patchGroup(id, { cookie: null, rows: new Map() });
+                    // Re-read: another edit may have landed while unsubscribing.
+                    const latest = get().groups.get(id);
+                    if (!latest || latest.tagIds.length === 0) {
+                        patchGroup(id, {
+                            busy: false,
+                            fusionStatus: null,
+                        });
+                    } else {
+                        // Keep busy=true; the fresh start owns the rest of the cycle.
+                        void get().startGroup(id);
+                    }
+                    return;
+                }
+
+                patchGroup(id, { cookie, busy: false });
             } catch (e) {
-                patchGroup(id, { busy: false, error: String(e) });
+                if (runSeq.get(id) !== seq) return;
+                groupChannels.delete(id);
+                patchGroup(id, { busy: false, error: formatError(e) });
             }
         },
 
         stopGroup: async (id) => {
             const g = get().groups.get(id);
-            if (!g || g.cookie === null) return;
+            if (!g) return;
+            nextRunSeq(id);
+            dropPending(id);
+            if (g.cookie === null) return;
             patchGroup(id, { busy: true });
             try {
                 const unsub = g.mode === "fusion" ? unsubscribeFusionApi : unsubscribeApi;
@@ -223,43 +461,23 @@ export const useSubscriptionStore = create<SubscriptionState>((set, get) => {
                     busy: false,
                 });
             } catch (e) {
-                patchGroup(id, { busy: false, error: String(e) });
+                patchGroup(id, { busy: false, error: formatError(e) });
             }
         },
 
-        clearAll: async () => {
-            // Unsubscribe every active group first (idempotent — the backend
-            // rebuild may have already torn them down, in which case the call
-            // errors and we swallow it), then drop channels + reset state.
-            const groups = get().groups;
-            for (const g of groups.values()) {
-                if (g.cookie !== null) {
-                    const unsub = g.mode === "fusion" ? unsubscribeFusionApi : unsubscribeApi;
-                    await unsub(g.cookie).catch(() => undefined);
-                }
-            }
-            groupChannels.clear();
-            set({ groups: new Map(), activeGroupId: null });
+        onRebinding: () => {
+            clearRuntime(false);
+            set({ tagsServer: null });
+        },
+
+        onConnected: (progId) => {
+            if (get().tagsServer === progId) return;
+            clearRuntime(true);
+            set({ tagsServer: progId });
         },
 
         onDisconnected: () => {
-            // 后端 disconnect 已停所有订阅；前端只清本地状态（cookie/rows/channel），
-            // 保留 groups 配置（tag 列表等）以便重连复用。
-            groupChannels.clear();
-            set((state) => {
-                const next = new Map<string, GroupState>();
-                for (const g of state.groups.values()) {
-                    next.set(g.id, {
-                        ...g,
-                        cookie: null,
-                        rows: new Map(),
-                        fusionStatus: null,
-                        busy: false,
-                        error: null,
-                    });
-                }
-                return { groups: next };
-            });
+            clearRuntime(false);
         },
     };
 });
