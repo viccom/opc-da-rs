@@ -5,10 +5,10 @@
 | Field | Value |
 | :--- | :--- |
 | **Crate** | `opc-da-client` |
-| **Version** | `0.2.0` |
+| **Version** | `0.3.1` |
 | **Purpose** | Backend-agnostic Rust library for interacting with OPC DA (Data Access) servers |
-| **Spec** | [spec.md](file:///c:/Users/WSALIGAN/code/opc-cli/opc-da-client/spec.md) |
-| **Status** | ✅ 0.2.0 baseline (Crates.io) |
+| **Spec** | [spec.md](./spec.md) |
+| **Status** | ✅ 0.3.1 (Crates.io) |
 
 The library provides an async, trait-based API that abstracts away the complexities of Windows COM/DCOM and the underlying OPC implementation. It follows a layered architecture: a **stable public API** (trait + data types) and **feature-gated backend implementations** that can be swapped without affecting consumer code.
 
@@ -30,19 +30,32 @@ The library provides an async, trait-based API that abstracts away the complexit
 ```
 opc-da-client/
 ├── Cargo.toml              # Crate manifest with feature flags
-├── README.md               # Crate documentation for crates.io
+├── README.md / README.zh-CN.md
+├── CHANGELOG.md            # Keep-a-Changelog (0.1.0 → Unreleased)
 ├── architecture.md         # This file — Technical Source of Truth
 ├── spec.md                 # Behavioral contracts — Behavioral Source of Truth
+├── .winmd/                 # OPCDA.winmd + OPCCOMN.winmd (bindgen input)
+├── examples/
+│   ├── remote_list.rs      # Remote DCOM enumeration diagnostic CLI
+│   └── verify_dcom_auth.rs # DCOM credential verification CLI
+├── tests/
+│   └── e2e.rs              # Real-server end-to-end (feature = e2e)
 └── src/
     ├── lib.rs              # Crate root: module declarations, public re-exports
+    ├── provider.rs         # OpcProvider trait (20 methods) + TagValue/OpcValue/handles
+    ├── subscription.rs     # SubscriptionHandle + IOPCDataCallback/Shutdown sinks + forwarding
+    ├── fusion_reader.rs    # FusionReader: push-preferred / sync-polling-fallback stream
     ├── com_guard.rs        # Internal RAII guard for COM init/teardown (ComGuard)
-    ├── provider.rs         # OpcProvider trait + TagValue struct
+    ├── com_worker.rs       # Dedicated COM thread: mpsc/oneshot dispatch, pooled reconnect,
+    │                       #   subscription health monitor + RebuildSubscription
     ├── helpers.rs          # COM utilities: friendly_com_hint, variant/quality/time converters
     ├── opc_da/             # Merged from vendor/opc_da (Phase 2)
     │   ├── mod.rs          # Module root with lint allows
-    │   ├── def.rs          # OPC DA type definitions (GroupState, ServerStatus, etc.)
-    │   ├── utils/          # COM memory management (RemoteArray, RemotePointer, etc.)
-    │   └── client/         # Client traits, versions (v1/v2/v3), iterator
+    │   ├── com_utils.rs    # COM memory management (RemoteArray, RemotePointer,
+    │   │                   #   clear_variant_array, clear_item_states)
+    │   ├── errors.rs       # OpcError + From<HRESULT>
+    │   ├── typedefs.rs     # Tag structures + AuthInfo/ServerInfo (Bridges own Box'd COAUTH*)
+    │   └── client/         # Per-interface traits, versions (v1/v2/v3), iterator
     ├── bindings/           # Frozen COM bindings (Phase 3)
     │   ├── da/             # OPCDA.winmd bindgen output
     │   └── comn/           # OPCCOMN.winmd bindgen output
@@ -61,13 +74,13 @@ All commands are run from the **workspace root** (`opc-cli/`).
 | Tool | Command |
 | :--- | :--- |
 | Formatter | `cargo fmt --all -- --check` |
-| Linter | `cargo clippy --workspace -- -D warnings` |
+| Linter | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | Tests | `cargo test --workspace` |
 | Verification Script | `pwsh -File scripts/verify.ps1` |
-| Release Merge Script | `powershell -File scripts/Merge-ToMain.ps1` |
+| Release Merge Script | `pwsh -File scripts/Merge-ToMain.ps1` |
 | Documentation | `cargo doc --no-deps --package opc-da-client` |
 
-The verification script ([verify.ps1](file:///c:/Users/WSALIGAN/code/opc-cli/scripts/verify.ps1)) runs all three verification gates sequentially. The release merge script ([Merge-ToMain.ps1](file:///c:/Users/WSALIGAN/code/opc-cli/scripts/Merge-ToMain.ps1)) automates clean merges to the `main` branch.
+The verification script ([verify.ps1](../scripts/verify.ps1)) runs the full gate sequentially: fmt → clippy → doctests → workspace tests → compat polyfill build (when `compat/` exists) → server build/registration → e2e client test (32 probes) → DA 2.0/3.0 interface matrix (75 probes). The release merge script ([Merge-ToMain.ps1](../scripts/Merge-ToMain.ps1)) automates clean merges to the `main` branch.
 
 ---
 
@@ -119,13 +132,28 @@ The verification script ([verify.ps1](file:///c:/Users/WSALIGAN/code/opc-cli/scr
 - **Coverage**: `read_tag_values` (happy, partial reject, all reject), `write_tag_value` (happy, add fail), `list_servers` (happy).
 - **Browse Coverage**: `browse_tags` (flat server, OPC_FLAT success, OPC_FLAT error fallback, OPC_FLAT empty fallback, hierarchical recursive, max_tags limit).
 
+### ComWorker Dispatch & Resilience Tests
+- **Location**: Co-located `#[cfg(test)] mod tests` in `com_worker.rs`.
+- **Coverage**: worker start/stop, server listing, write dispatch, connection-cache reuse, stale-connection
+  eviction, panic propagation **and panic-payload capture**, graceful drop during an active request,
+  init failure; subscription Advise wiring (data + shutdown), sink rebuild keeping `rx` open,
+  health-monitor stale detection / no premature rebuild, exponential backoff, rebuild failures surfacing
+  on the error channel, keep-alive failure tolerance, group cleanup on failed subscribe.
+
+### Subscription / Fusion Tests
+- `subscription.rs`: forwarding is non-blocking (`try_send`) and drops are observable; `Mutex` poisoning
+  does not panic.
+- `fusion_reader.rs`: push mode preferred, polling fallback when push is blocked, graceful teardown.
+
 ### Doc Tests
 - `friendly_com_hint()` — runnable doctest in `helpers.rs`.
 - `ComGuard::new()` — internal-only ignored doctest in `com_guard.rs`.
 
 ### Integration / Manual
-- Tested against real OPC servers (Matrikon, ABB, Kepware) on Windows.
-- See [spec.md § Required Test Coverage](file:///c:/Users/WSALIGAN/code/opc-cli/opc-da-client/spec.md) for the full checklist.
+- Tested against real OPC servers (Matrikon, ABB, Kepware) on Windows; `tests/e2e.rs` (`feature = e2e`)
+  covers browse/read/write/subscribe/status/properties/reconnect against a live server.
+- The workspace e2e gate drives the self-built `opc-da-server` / `opc-da-server-sim` (see `opc-da-client-test`).
+- See [spec.md § Required Test Coverage](./spec.md) for the full checklist.
 
 ---
 
@@ -151,8 +179,9 @@ The verification script ([verify.ps1](file:///c:/Users/WSALIGAN/code/opc-cli/scr
 | `chrono` | 0.4.43 | FILETIME → local time conversion |
 | `tokio` | 1.43.0 | Async runtime (`rt`, `sync` features) |
 | `tracing` | 0.1.41 | Structured logging |
+| `thiserror` | 2.0 | `OpcError` derive |
 | `windows` | 0.61.3 | Win32 COM/DCOM/Foundation/Variant APIs |
-| `windows-core` | 0.61.3 | Core COM runtime types (HRESULT, PWSTR, etc.) |
+| `windows-core` | 0.61.2 | Core COM runtime types (HRESULT, PWSTR, etc.) |
 
 ### Backend: `opc-da-backend` (default feature)
 
@@ -175,6 +204,8 @@ graph TD
     subgraph "Public API (Stable)"
         Trait["trait OpcProvider"]
         TagValue["struct TagValue"]
+        Handles["SubscriptionHandle / ShutdownHandle"]
+        Fusion["struct FusionReader"]
         Hint["fn friendly_com_hint()"]
         FmtHR["fn format_hresult()"]
     end
@@ -182,25 +213,29 @@ graph TD
     subgraph "Backend (Feature-Gated)"
         Wrapper["OpcDaClient"]
         Browse["browse_recursive()"]
+        Worker["ComWorker (dedicated thread)"]
     end
 
     subgraph "Internal Modules"
         Guard["struct ComGuard"]
         ClientTraits["client::traits"]
-        Defs["def.rs"]
-        Utils["utils/ (memory)"]
+        Typedefs["typedefs.rs"]
+        ComUtils["com_utils.rs (memory)"]
         Bindings["bindings/ (da, comn)"]
         Connector["connector.rs"]
     end
 
     Trait --> Wrapper
-    Wrapper --> Connector
+    Wrapper --> Worker
+    Worker --> Connector
     Connector --> Browse
-    Connector --> Guard
-    Wrapper --> ClientTraits
-    ClientTraits --> Defs & Utils
+    Worker --> Guard
+    Worker --> ClientTraits
+    ClientTraits --> Typedefs & ComUtils
     ClientTraits --> Bindings
     Bindings --> WinCOM["Windows COM/DCOM"]
+    Trait -.-> Handles
+    Fusion --> Trait
     Wrapper -.-> FmtHR
     FmtHR -.-> Hint
 ```

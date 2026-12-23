@@ -3,7 +3,7 @@
 > **Behavioral Source of Truth** for the `opc-da-client` library crate.
 > Defines *what* each module should do — independent of current implementation.
 >
-> Last verified against: e74ee22
+> Last verified against: 3314c2d (2026-12-23)
 
 ---
 
@@ -22,7 +22,9 @@ All methods use `#[async_trait]`.
 | Method | Signature | Description |
 | :--- | :--- | :--- |
 | `list_servers` | `async fn list_servers(&self, host: &str) -> OpcResult<Vec<String>>` | Enumerate OPC DA servers on `host` (local or remote DCOM). |
+| `list_servers_with_details` | `async fn list_servers_with_details(&self, host: &str) -> OpcResult<Vec<ServerDesc>>` | Enrich the server list with CLSID + vendor user-type (`IOPCServerList::GetClassDetails`). Default impl degrades to ProgID-only. |
 | `browse_tags` | `async fn browse_tags(&self, server: &str, max_tags: usize, progress: Arc<AtomicUsize>, tags_sink: Arc<Mutex<Vec<String>>>, data_type: u16, access_rights: u32) -> OpcResult<Vec<String>>` | Recursively discover tags with optional data-type/access-rights filter. |
+| `browse_children` | `async fn browse_children(&self, server: &str, branch_path: Option<String>, data_type: u16, access_rights: u32) -> OpcResult<BrowseChildren>` | Lazy one-level browse: returns `BrowseChildren { branches, leaves }` under `branch_path` (`None` = root). |
 | `read_tag_values` | `async fn read_tag_values(&self, server: &str, tag_ids: Vec<String>) -> OpcResult<Vec<TagValue>>` | Read current value, quality, and timestamp (`IOPCSyncIO::Read`). |
 | `write_tag_value` | `async fn write_tag_value(&self, server: &str, tag_id: &str, value: OpcValue) -> OpcResult<WriteResult>` | Write a typed value to a single tag (`IOPCSyncIO::Write`). |
 | `get_server_status` | `async fn get_server_status(&self, server: &str) -> OpcResult<ServerStatus>` | Query server status — vendor info, state, group count (`IOPCServer::GetStatus`). |
@@ -31,7 +33,7 @@ All methods use `#[async_trait]`.
 | `read_tag_values_max_age` | `async fn read_tag_values_max_age(&self, server: &str, tag_ids: Vec<String>, max_age_ms: u32) -> OpcResult<Vec<TagValue>>` | Read with maximum-age constraint (`IOPCSyncIO2::ReadMaxAge`, DA 3.0). |
 | `write_tag_value_vqt` | `async fn write_tag_value_vqt(&self, server: &str, tag_id: &str, value: OpcValue, quality: Option<u16>, timestamp: Option<SystemTime>) -> OpcResult<WriteResult>` | Write value + quality + timestamp (`IOPCSyncIO2::WriteVQT`, DA 3.0). |
 | `get_error_string` | `async fn get_error_string(&self, server: &str, hresult: i32) -> OpcResult<String>` | Server-localized error description (`IOPCCommon::GetErrorString`). |
-| `subscribe` | `async fn subscribe(&self, server: &str, tag_ids: Vec<String>, update_rate: u32) -> OpcResult<SubscriptionHandle>` | Subscribe to data-change notifications (`IOPCDataCallback` + `Advise`). Returns a `SubscriptionHandle{cookie, rx}`. |
+| `subscribe` | `async fn subscribe(&self, server: &str, tag_ids: Vec<String>, update_rate: u32) -> OpcResult<SubscriptionHandle>` | Subscribe to data-change notifications (`IOPCDataCallback` + `Advise`). Returns `SubscriptionHandle { cookie, rx, errors, last_update }` — `errors` carries rebuild failures after a silently-dead callback, `last_update` exposes callback liveness (ms since UNIX_EPOCH). |
 | `unsubscribe` | `async fn unsubscribe(&self, cookie: u32) -> OpcResult<()>` | Tear down a subscription by cookie (`Unadvise`). |
 | `subscribe_shutdown` | `async fn subscribe_shutdown(&self, server: &str) -> OpcResult<ShutdownHandle>` | Subscribe to server-shutdown notifications (`IOPCShutdown`). |
 | `unsubscribe_shutdown` | `async fn unsubscribe_shutdown(&self, cookie: u32) -> OpcResult<()>` | Tear down a shutdown subscription. |
@@ -199,8 +201,11 @@ All methods use `#[async_trait]`.
 | Method | Signature | Description |
 | :--- | :--- | :--- |
 | `new(connector: C)` | `fn new(connector: C) -> OpcResult<Self>` | Constructs a new wrapper, launching the dedicated COM worker thread. |
+| `with_credentials(host, credentials)` | `fn with_credentials(host: impl Into<String>, credentials: AuthCredentials) -> OpcResult<Self>` | Builds a `ComConnector` bound to `host` with explicit DCOM credentials (`COAUTHIDENTITY`). Empty `user` falls back to the current logged-in user. |
+| `disconnect(server)` | `async fn disconnect(&self, server: &str) -> OpcResult<()>` | Evict the pooled connection for `server` and release its COM proxy. |
+| `reconnect(server)` | `async fn reconnect(&self, server: &str) -> OpcResult<()>` | Force-evict the pooled connection and establish a fresh one. |
 
-Implements `OpcProvider` for all four trait methods by dispatching to the `ComWorker`.
+Implements every `OpcProvider` method by dispatching the corresponding request to the `ComWorker`.
 
 **Invariants:**
 *   All COM work runs on a dedicated, long-lived `ComWorker` thread, avoiding repeated initialization overhead and solving COM thread-affinity constraints.
@@ -276,25 +281,38 @@ Before calling `browse_recursive`, `browse_tags` attempts `BrowseOPCItemIDs(OPC_
 
 ##### `client::traits::*`
 
-Contains the core definitions and abstractions representing OPC DA concepts:
-- `ClientTrait`: Enumerate and connect to OPC DA servers.
-- `ServerTrait`: Create OPC items and groups, introspect namespaces.
-- `ItemMgtTrait`: Manage items natively via the server-internal arrays.
-- `SyncIoTrait`: Blocking read and write operations.
-- `BrowseServerAddressSpaceTrait`: Navigation properties.
+Contains one trait file per COM interface, representing OPC DA concepts:
+- `ClientTrait`: Enumerate and connect to OPC DA servers (`create_server` / `create_server2` / `get_servers`).
+- `ServerTrait`: Create OPC items and groups (`IOPCServer`), status and namespace introspection.
+- `BrowseServerAddressSpaceTrait`: Navigation properties (`IOPCBrowseServerAddressSpace`).
+- `BrowseTrait`: DA 3.0 one-shot browse (`IOPCBrowse`).
+- `ItemMgtTrait`: Add/validate/remove items (`IOPCItemMgt`).
+- `SyncIoTrait` / `SyncIo2Trait`: Blocking read/write; MaxAge read and VQT write (DA 3.0).
+- `AsyncIo*Trait`: `IOPCAsyncIO` / `IOPCAsyncIO2` / `IOPCAsyncIO3` callback-based I/O.
+- `GroupStateMgtTrait` / `GroupStateMgt2Trait`: Group state and keep-alive.
+- `ConnectionPointContainerTrait`: `IConnectionPointContainer` — subscription entry point.
+- `ItemPropertiesTrait`, `ItemIoTrait`, `ItemDeadbandMgtTrait`, `ItemSamplingMgtTrait`,
+  `PublicGroupStateMgtTrait`, `ServerPublicGroupsTrait`, `CommonTrait`, `DataObjectTrait`.
 
-##### `def::*`
+##### `com_utils::*`
 
-Definitions representing domain structures mapping to the `tagOPC*` struct data:
-- `ServerStatus` / `ServerState`: Enums detailing health and run-state.
-- `ItemDef` / `ItemResult`: Types detailing an item added/returned individually.
+- `RemoteArray` / `RemotePointer`: Safely wrap `CoTaskMemAlloc` structures and route through `Drop`.
+- `clear_variant_array` / `clear_item_states`: `VariantClear` every embedded BSTR/SafeArray before the
+  container buffer is freed — the only guard against VARIANT leaks on read/write paths.
+
+##### `typedefs::*`
+
+Domain structures mapping to the `tagOPC*` structs:
+- `ServerStatus` / `ServerState`: Server health and run-state.
+- `ItemDef` / `ItemResult`: Item added/returned individually.
 - `GroupState`: Metadata bounding an OPC Group Object.
-- `BrowseType` / `NamespaceType`: Classification rules to discern flat from tiered namespaces.
+- `AuthInfo` / `ServerInfo` + `AuthInfoBridge` / `ServerInfoBridge`: DCOM credentials and remote server
+  descriptors. Bridges own the `COAUTHINFO` / `COAUTHIDENTITY` heap allocations (`Box`) so pointers stay
+  valid after moves.
 
-##### `utils::*`
+##### `errors::*`
 
-- `RemoteArray` / `RemotePointer`: Safely wrap `CoTaskMemAlloc` structures and properly route through `Drop`.
-- `LocalPointer`: Handle local allocations moving into `CoTaskMem`.
+- `OpcError` + `From<HRESULT>`: canonical error type across the crate.
 
 **Invariants:**
 - Relies exclusively on `TryFromNative` and `ToNative` bridging to interop efficiently without unsafe footprints bleeding out.
@@ -385,8 +403,15 @@ Defined in § 1.1. See table above.
 - [x] `test_connection_cache_reuse` — server connection pooling across requests (`connect_count == 1`).
 - [x] `test_stale_connection_eviction` — auto-eviction & transparent reconnect on COM/RPC error (`connect_count == 2`).
 - [x] `test_worker_panic_propagation` — worker thread panic safety & error propagation to caller.
+- [x] `test_worker_panic_payload_is_captured` — panic payload (message) is recorded, not swallowed.
 - [x] `test_drop_during_active_request` — graceful worker thread shutdown.
 - [x] `test_worker_init_failure` — initialization error handling.
+- [x] `test_worker_subscribes_via_mock` — subscribe dispatch & Advise wiring.
+- [x] `test_rebuild_subscription_keeps_rx_open` — sink rebuild does not close the client channel.
+- [x] `test_health_monitor_stale_triggers_rebuild` — silent callback death detected → rebuild.
+- [x] `test_health_monitor_no_premature_rebuild` — quiet-but-alive subscription left untouched.
+- [x] `test_monitor_backoff_on_repeated_rebuild_failure` — exponential backoff between rebuild attempts.
+- [x] `test_rebuild_failure_surfaces_on_error_channel` — rebuild failures reach `SubscriptionHandle::errors`.
 
 ### Mock-Backend Integration Tests (in `opc_da.rs`)
 

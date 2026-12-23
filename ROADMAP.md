@@ -1,12 +1,17 @@
 # ROADMAP — OPC DA Client 完整化计划
 
-> **状态**: 活跃追踪 ｜ **最后更新**: 2026-07-28 ｜ **平台**: Windows-only（COM/DCOM，约束已确认）
+> **状态**: 已完成（历史追踪，不再更新）｜ **最后核对**: 2026-12-23 ｜ **平台**: Windows-only（COM/DCOM，约束已确认）
+>
+> **核对结论**：Phase 1-3 全部任务完成；2026-07-29 经真实服务器（Matrikon.OPC.Simulation.1）+ 远程 DCOM e2e 验证。
+> 现行 `OpcProvider` 共 **20 个方法**。后续演进（`opc-da-server` / `opc-da-server-sim` / `opc-da-desktop` /
+> `opc-da-gpui` / `FusionReader` / 订阅自愈）不在本计划范围内，见 git log 与 `ARCHITECTURE_DIAGRAM.md`。
+> 下文中的行号与 API 描述均为 2026-07-28 的历史快照，不代表当前代码。
 
 ## 目的
 
 把 `opc-da-client` 从「轮询客户端骨架」推进到「完整、实用的 OPC DA client 库」。本文件是缺失能力实现的**单一追踪真相源**，与 `spec.md`（行为契约）、`opc-da-client/architecture.md`（技术架构）并列。
 
-## 当前基线（2026-07-28 审查结论）
+## 当前基线（2026-07-28 审查结论，历史快照）
 
 生产路径仅 **5 个 COM 接口真正可用**：`IOPCServer`(组管理)、`IOPCBrowseServerAddressSpace`、`IOPCItemMgt`(AddItems)、`IOPCSyncIO`(Read/Write)、`IOPCServerList`(枚举)。`OpcProvider` trait 仅暴露 4 个方法（`list_servers`/`browse_tags`/`read_tag_values`/`write_tag_value`）。另有 19 个接口处于「已实现未暴露 / 仅死代码 / 完全缺失」状态。详见审查报告与 `opc-da-client/architecture.md`。
 
@@ -298,3 +303,4 @@
 | 2026-07-28 | P2-02 set_keep_alive + P2-05 dispatch_with_retry 指数退避（max 3 次，50/100/200ms backoff，stale_connection 测试适配）。Phase 2 达 8/8。clippy 全绿、47 单测。至此 Phase 1/2/3 全部完成，ROADMAP 实质 100% |
 | 2026-07-29 | 端到端测试套件落地（`e2e` feature + `tests/e2e.rs`，19 测试）连真实 `Matrikon.OPC.Simulation.1` 验证：browse(99 tags)/read/read_max_age(DA3.0)/write scalar/batch/VQT/subscribe(**收到 OnDataChange 推送**)/get_server_status/get_item_properties(14)/get_error_string/set_subscription_rate(2000ms)/set_keep_alive(5000ms,DA3.0)/set_locale/set_client_name/disconnect/reconnect **全 19 测试通过**。list_servers 返回空——根因：Matrikon 的 Implemented Categories(CATID) 仅注册在 32位注册表视图，64位 `IOPCServerList` 枚举不到（CLSID/ProgID 64位可见，故 connect/browse/read/write 正常）；remote 192.168.199.155 需 DCOM 权限配置 |
 | 2026-07-29 | **远程 DCOM 端到端验证 + 关键 bug 修复**：新增 `examples/remote_list.rs` 诊断 CLI。32位 client 成功列出远程 192.168.199.155 的 `Matrikon.OPC.Simulation.1`。修复 `create_server2`/`get_servers` 的 **AuthInfo Bridge 悬垂指针 bug**（`try_to_native()` 返回临时 `COAUTHINFO`，`pAuthInfo` 取址后立即 drop → 32位 `0x800703E6`；64位侥幸不崩）→ 改用 `COSERVERINFO{pAuthInfo:null}`（DCOM 默认认证=当前登录用户，与 32位 Takebishi client 一致）。64位仍 `0x800706BA`（远程机仅 32位 OPC Core Components）。`.cargo/config.toml` 改 BuildTools 正确 linker 路径 |
+| 2026-12-23 | **状态核对（文档同步）**：Phase 1-3 完成状态与现行代码一致；`OpcProvider` 现为 20 方法（新增 `list_servers_with_details` / `browse_children` 等）。Bridge 已演进为 `Box` 持有 `COAUTHINFO`/`COAUTHIDENTITY`，支持真正的 `AuthCredentials`（`pAuthInfo:null` 仅为空 user 回退）。本文件转为历史追踪，不再更新 |

@@ -6,13 +6,14 @@
 
 ## 🧩 组件
 
-本仓库是一个 Cargo 工作区，包含六个 crate：
+本仓库是一个 Cargo 工作区，包含七个 crate：
 
 | Crate | 侧 | 说明 |
 | :--- | :--- | :--- |
 | **[`opc-cli`](./opc-cli/)** | 客户端 | 交互式 TUI 应用（`ratatui` + `crossterm`）。 |
 | **[`opc-da-desktop`](./opc-da-desktop/)** | 客户端 | Tauri 2 桌面 GUI（React + TypeScript），用于浏览 / 订阅 / 写入。（[README](./opc-da-desktop/README.md)） |
-| **[`opc-da-client`](./opc-da-client/)** | 客户端 | 异步 OPC DA 库——`OpcProvider` trait + 原生 `windows-rs` COM 后端，两个客户端共用。（[README](./opc-da-client/README.zh-CN.md)） |
+| **[`opc-da-gpui`](./opc-da-gpui/)** | 客户端 | 原生 GPUI 桌面 GUI（纯 Rust，无 WebView），与 Tauri 版信息架构对齐。（[README](./opc-da-gpui/README.md)） |
+| **[`opc-da-client`](./opc-da-client/)** | 客户端 | 异步 OPC DA 库——`OpcProvider` trait + 原生 `windows-rs` COM 后端，全部客户端共用。（[README](./opc-da-client/README.zh-CN.md)） |
 | **[`opc-da-server`](./opc-da-server/)** | 服务器 | OPC DA **2.0/3.0 Custom Interfaces** 服务端库（`IOPCServer` / `Group` / `ItemMgt` / `SyncIO` / `AsyncIO2` / `Browse` / `ItemProperties`）；不支持 DA 1.0（`IOPCAsyncIO` / `IDataObject`）。+ 全局推送调度器 + GIT 跨 apartment 回调。 |
 | **[`opc-da-server-sim`](./opc-da-server-sim/)** | 服务器 | 仿真服务器（对标 `Matrikon.OPC.Simulation`），x64 + x86。（[README](./opc-da-server-sim/README.md)） |
 | **[`opc-da-client-test`](./opc-da-client-test/)** | 测试 | 端到端测试程序，驱动 `opc-da-client` 对接 `opc-da-server` / `opc-da-server-sim`。 |
@@ -23,7 +24,7 @@
 
 本项目以 Cargo 工作区组织，横跨 OPC DA 的客户端与服务器两侧：
 
-- **客户端**（`opc-cli`、`opc-da-desktop`）基于 **`opc-da-client`** 库——原生 Windows COM 库（`windows-rs`），通过 async trait（`OpcProvider`）抽象 OPC DA 通信，泛型于 `ServerConnector` 便于 mock。
+- **客户端**（`opc-cli`、`opc-da-desktop`、`opc-da-gpui`）基于 **`opc-da-client`** 库——原生 Windows COM 库（`windows-rs`），通过 async trait（`OpcProvider`）抽象 OPC DA 通信，泛型于 `ServerConnector` 便于 mock。
 - **服务器**（`opc-da-server-sim`）基于 **`opc-da-server`** 库——原生 OPC DA **2.0/3.0 Custom Interfaces** 服务端实现（`IOPCServer` / `Group` / `SyncIO` / `AsyncIO2` / `Browse`…），含全局推送调度器与 Global Interface Table（GIT）跨 apartment 回调，让 STA 客户端（PsOPCClient、Prosys）收 `OnDataChange` 不报 `RPC_E_WRONG_THREAD`。不支持 OPC DA 1.0（`IOPCAsyncIO` / `IDataObject`）以及 OPC DA Automation / XML DA / A&E；精确覆盖矩阵见 [`opc-da-server/README.md`](./opc-da-server/README.md#protocol-coverage)。
 
 完整客户端设计见 **[opc-da-client/architecture.md](./opc-da-client/architecture.md)**，服务器侧接线见 **[opc-da-server-sim/README.md](./opc-da-server-sim/README.md)**。
@@ -34,7 +35,7 @@
 - **显式 DCOM 凭据**：用独立的 user/password/domain 认证远程服务器——适用于跨域或服务账户访问。
 - **分层浏览**：递归探查复杂服务器命名空间，支持超时收割部分结果、数据类型/访问权限过滤，以及惰性单层浏览（`browse_children`）。
 - **实时订阅**：经 `IOPCDataCallback` 的事件驱动数据变更通知（真正的推送，非轮询），并在回调静默失效时自愈。TUI 另支持 1 秒自动刷新轮询作为兜底。
-- **融合读取器**：推送优先 / 轮询兜底的流（`FusionReader`），使被拦的反向 DCOM 回调绝不会让消费方拿到过期数据——桌面端使用。
+- **融合读取器**：推送优先 / 轮询兜底的流（`FusionReader`），使被拦的反向 DCOM 回调绝不会让消费方拿到过期数据——两个桌面端均使用。
 - **标签读写**：同步读、MaxAge 读（`IOPCSyncIO2`）、VQT 写（值 + 质量 + 时间戳）、批量操作。
 - **诊断**：服务器状态（`IOPCServer::GetStatus`）、项属性（EU/数据类型/访问权限）、本地化错误串、服务器关停通知。
 - **连接韧性**：连接池 + 失效代理驱逐 + 指数退避重连 + 显式 disconnect/reconnect API。
@@ -80,7 +81,7 @@ target\i686-pc-windows-msvc\release\opc-da-server-sim.exe /RegServer
 
 > ⚠ **位宽**：32 位客户端连 64 位服务器，若 `System32\OPCProxy.dll`（64 位）缺失，跨位宽 marshaling 可能崩溃——请让服务器位宽匹配客户端，或安装 64 位 OPC Core Components。详见 [opc-da-server-sim/README.md](./opc-da-server-sim/README.md)。
 
-CI 构建**两种**位宽，在每个 `v*` tag 的 GitHub Release 上发布 `opc-da-server-sim-x64.exe` + `opc-da-server-sim-x86.exe`（+ `opc-da-server-x64.exe`）。
+CI 构建**两种**位宽，在每个 `v*` tag 的 GitHub Release 上发布完整资产集：`opc-cli-x64.exe`、`opc-da-desktop-x64.exe` / `-x86.exe`、`opc-da-gpui-x64.exe`、`opc-da-server-sim-x64.exe` / `-x86.exe`、`opc-da-server-x64.exe`。
 
 ## ⌨️ 按键操作
 

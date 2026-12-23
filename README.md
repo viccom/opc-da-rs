@@ -6,13 +6,14 @@ A modern Rust workspace for OPC DA (Data Access) on Windows — async **clients*
 
 ## 🧩 Components
 
-This repository is a Cargo workspace with six crates:
+This repository is a Cargo workspace with seven crates:
 
 | Crate | Side | Description |
 | :--- | :--- | :--- |
 | **[`opc-cli`](./opc-cli/)** | client | Interactive TUI application (`ratatui` + `crossterm`). |
 | **[`opc-da-desktop`](./opc-da-desktop/)** | client | Tauri 2 desktop GUI (React + TypeScript) for browsing / subscribing / writing. ([README](./opc-da-desktop/README.md)) |
-| **[`opc-da-client`](./opc-da-client/)** | client | Async OPC DA library — `OpcProvider` trait + native `windows-rs` COM backend, shared by both clients. ([README](./opc-da-client/README.md)) |
+| **[`opc-da-gpui`](./opc-da-gpui/)** | client | Native GPUI desktop GUI (pure Rust, no WebView) mirroring the Tauri app. ([README](./opc-da-gpui/README.md)) |
+| **[`opc-da-client`](./opc-da-client/)** | client | Async OPC DA library — `OpcProvider` trait + native `windows-rs` COM backend, shared by all clients. ([README](./opc-da-client/README.md)) |
 | **[`opc-da-server`](./opc-da-server/)** | server | OPC DA **2.0/3.0 Custom Interfaces** server library (`IOPCServer` / `Group` / `ItemMgt` / `SyncIO` / `AsyncIO2` / `Browse` / `ItemProperties`); DA 1.0 (`IOPCAsyncIO` / `IDataObject`) not supported. + global push scheduler + GIT cross-apartment callback. |
 | **[`opc-da-server-sim`](./opc-da-server-sim/)** | server | Simulation server (drop-in for `Matrikon.OPC.Simulation`), x64 + x86. ([README](./opc-da-server-sim/README.md)) |
 | **[`opc-da-client-test`](./opc-da-client-test/)** | test | End-to-end test harness driving `opc-da-client` against `opc-da-server` / `opc-da-server-sim`. |
@@ -23,7 +24,7 @@ Further reading: high-level map in **[ARCHITECTURE_DIAGRAM.md](./ARCHITECTURE_DI
 
 The project is structured as a Cargo workspace spanning both sides of OPC DA:
 
-- **Clients** (`opc-cli`, `opc-da-desktop`) sit on top of the **`opc-da-client`** library — a native Windows COM library (`windows-rs`) that abstracts OPC DA through an async trait (`OpcProvider`), generic over `ServerConnector` for easy mocking.
+- **Clients** (`opc-cli`, `opc-da-desktop`, `opc-da-gpui`) sit on top of the **`opc-da-client`** library — a native Windows COM library (`windows-rs`) that abstracts OPC DA through an async trait (`OpcProvider`), generic over `ServerConnector` for easy mocking.
 - **Servers** (`opc-da-server-sim`) sit on top of the **`opc-da-server`** library — a native OPC DA **2.0/3.0 Custom Interfaces** server implementation (`IOPCServer` / `Group` / `SyncIO` / `AsyncIO2` / `Browse` …) with a global push scheduler and Global Interface Table (GIT) cross-apartment callback, so STA clients (PsOPCClient, Prosys) receive `OnDataChange` without `RPC_E_WRONG_THREAD`. OPC DA 1.0 (`IOPCAsyncIO` / `IDataObject`) and OPC DA Automation / XML DA / A&E are not implemented; see [`opc-da-server/README.md`](./opc-da-server/README.md#protocol-coverage) for the exact coverage matrix.
 
 See **[opc-da-client/architecture.md](./opc-da-client/architecture.md)** for the full client design, and **[opc-da-server-sim/README.md](./opc-da-server-sim/README.md)** for the server-side wiring.
@@ -34,7 +35,7 @@ See **[opc-da-client/architecture.md](./opc-da-client/architecture.md)** for the
 - **Explicit DCOM Credentials**: Authenticate to remote servers with a dedicated user/password/domain — for cross-domain or service-account access.
 - **Hierarchical Browsing**: Recursive exploration of complex server namespaces with partial-result harvesting on timeout, data-type/access-rights filtering, and lazy one-level browse (`browse_children`).
 - **Real-time Subscription**: Event-driven data-change notifications via `IOPCDataCallback` (true push, not polling), with self-healing on a silently-dead callback. The TUI also supports 1-second auto-refresh polling as a fallback.
-- **Fusion Reader**: A push-preferred / polling-fallback stream (`FusionReader`) so a blocked reverse-DCOM callback can never leave consumers with stale data — used by the desktop app.
+- **Fusion Reader**: A push-preferred / polling-fallback stream (`FusionReader`) so a blocked reverse-DCOM callback can never leave consumers with stale data — used by both desktop apps.
 - **Tag Read/Write**: Synchronous read, MaxAge read (`IOPCSyncIO2`), VQT write (value + quality + timestamp), and batch operations.
 - **Diagnostics**: Server status (`IOPCServer::GetStatus`), item properties (EU/data type/access rights), localized error strings, server-shutdown notifications.
 - **Connection Resilience**: Connection pooling with stale-proxy eviction, exponential-backoff reconnect, explicit disconnect/reconnect API.
@@ -80,7 +81,7 @@ Then connect any standard OPC DA client to ProgID **`opc-da-rs.Sim.1`** (hierarc
 
 > ⚠ **Bitness**: a 32-bit client connecting to a 64-bit server may crash on cross-bitness marshaling when `System32\OPCProxy.dll` (64-bit) is missing — match the server bitness to your client, or install the 64-bit OPC Core Components. Full details in [opc-da-server-sim/README.md](./opc-da-server-sim/README.md).
 
-CI builds **both** bitnesses and publishes `opc-da-server-sim-x64.exe` + `opc-da-server-sim-x86.exe` (+ `opc-da-server-x64.exe`) to the GitHub Release on every `v*` tag.
+CI builds **both** bitnesses and publishes the full asset set to the GitHub Release on every `v*` tag: `opc-cli-x64.exe`, `opc-da-desktop-x64.exe` / `-x86.exe`, `opc-da-gpui-x64.exe`, `opc-da-server-sim-x64.exe` / `-x86.exe`, and `opc-da-server-x64.exe`.
 
 ## ⌨️ Controls
 
